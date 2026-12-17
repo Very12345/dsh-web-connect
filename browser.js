@@ -258,15 +258,18 @@ export class ChromeBrowser {
       const focus = await client.send('Runtime.evaluate', { expression: focusExpression, returnByValue: true })
       const focused = focus.result?.value
       if (!focused?.ok) throw new Error('没有找到网页输入框')
-      await client.send('Input.insertText', { text }, 15000)
-      await sleep(500)
+      let insertError = null
+      try { await client.send('Input.insertText', { text }, 5000) } catch (error) { insertError = error }
+      await sleep(700)
       const verify = await client.send('Runtime.evaluate', { expression: `(() => {
         const el = [...document.querySelectorAll('div[contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]')].filter(e => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 10; }).pop();
         if (!el) return '';
         return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : el.innerText;
       })()`, returnByValue: true })
       const current = String(verify.result?.value || '')
-      if (!current.includes(text.slice(0, Math.min(80, text.length)))) throw new Error('文本没有成功填入网页输入框')
+      if (!current.includes(text.slice(0, Math.min(80, text.length)))) {
+        throw new Error('文本没有成功填入网页输入框' + (insertError ? '：' + String(insertError.message || insertError) : ''))
+      }
       const clickExpression = `(() => {
         const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
         const preferred = [
