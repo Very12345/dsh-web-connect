@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-connect",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Web Connect — bridge web ChatGPT/DeepSeek (fetch only) with a local DSH dispatcher, workspaces, files and browser tabs.",
   "type": "module",

@@ -783,8 +783,25 @@ export function apply(ctx, rawConfig = {}) {
   const CHATGPT_EXTRACT = `(() => {
     const nodes = [...document.querySelectorAll('[data-message-author-role]')];
     const messages = nodes.map((el) => ({ role: el.getAttribute('data-message-author-role') || 'unknown', text: (el.innerText || '').trim() })).filter((m) => m.text !== '');
-    let text = messages.map((m) => (m.role + ': ' + m.text)).join('\\n\\n');
-    if (!text) text = (document.querySelector('main')?.innerText || document.body.innerText || '').trim();
+    const raw = (document.querySelector('main')?.innerText || document.body.innerText || '');
+    if (messages.length === 0) {
+      const start = raw.indexOf('You said:');
+      const end = raw.lastIndexOf('ChatGPT can make mistakes');
+      const transcript = start >= 0 ? raw.slice(start, end > start ? end : undefined) : raw;
+      const parts = transcript.split(/(You said:|ChatGPT said:)/);
+      for (let i = 1; i < parts.length; i += 2) {
+        const role = parts[i].startsWith('You') ? 'user' : 'assistant';
+        const value = (parts[i + 1] || '').trim();
+        if (value) messages.push({ role, text: value });
+      }
+    }
+    const sep = String.fromCharCode(10) + String.fromCharCode(10);
+    let text = messages.map((m) => (m.role + ': ' + m.text)).join(sep);
+    if (!text) {
+      const start = raw.indexOf('You said:');
+      const end = raw.lastIndexOf('ChatGPT can make mistakes');
+      text = start >= 0 ? raw.slice(start, end > start ? end : undefined).trim() : raw.trim();
+    }
     return { title: document.title, url: location.href, messages, text: text.slice(0, 60000) };
   })()`
 
@@ -794,6 +811,9 @@ export function apply(ctx, rawConfig = {}) {
     const provider = browser.selected.provider
     if (provider !== 'deepseek' && provider !== 'chatgpt') throw new Error(`暂不支持的网页渠道：${provider}`)
     const expression = provider === 'deepseek' ? DEEPSEEK_EXTRACT : CHATGPT_EXTRACT
+    // A BSK-controlled tab can require a fresh control context after page
+    // transitions (for example, sending the first message turns / into /c/...).
+    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000) } catch { /* evaluate below reports the real failure */ }
     const result = await runBsk(['evaluate', '--session', browser.sessionId, '--json', '--unverified', '--timeout', '25s', expression], 35000)
     const value = result?.value ?? result
     return {
@@ -841,8 +861,14 @@ export function apply(ctx, rawConfig = {}) {
     const browser = state.browser || {}
     if (!browser.sessionId || !browser.selected) throw new Error('还没有选择网页对话')
     const provider = browser.selected.provider
-    const selectors = provider === 'deepseek' ? ['textarea'] : provider === 'chatgpt' ? ['#prompt-textarea', '[contenteditable="true"][data-placeholder]', 'div[contenteditable="true"]'] : []
+    // Current ChatGPT builds use a ProseMirror contenteditable div without an
+    // id; older builds used #prompt-textarea. Put the working selector first.
+    const selectors = provider === 'deepseek' ? ['textarea'] : provider === 'chatgpt' ? ['div[contenteditable="true"]', '#prompt-textarea', '[contenteditable="true"]'] : []
     if (selectors.length === 0) throw new Error(`暂不支持的网页渠道：${provider}`)
+    // BSK needs a fresh synchronize after the page (or its frame) changes;
+    // otherwise fill fails with "A page frame changed" and press rejects a
+    // stale control context. Sync -> fill -> sync -> press is the stable path.
+    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000) } catch { /* fill reports the real failure */ }
     let lastError = null
     let usedSelector = null
     for (const selector of selectors) {
@@ -855,9 +881,34 @@ export function apply(ctx, rawConfig = {}) {
       }
     }
     if (!usedSelector) throw new Error(`找不到网页输入框，可能页面结构已变化：${lastError?.message ?? lastError}`)
-    await sleep(250)
-    await runBsk(['press', 'Enter', '--session', browser.sessionId, '--json'], 20000)
-    return { ok: true, provider, selector: usedSelector, submitted: true, at: nowIso() }
+    await sleep(450)
+    // ChatGPT/DeepSeek are live pages. A sync captured during a small DOM
+    // transition can go stale before press validates it ("strict observation
+    // changed before this action"). Re-sync and retry only when BSK says the
+    // action was not admitted because the observation changed; effectful send
+    // errors are never blindly replayed.
+    let observationId = null
+    let submitError = null
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        const synced = await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000)
+        observationId = synced?.observation_id || synced?.observation?.observation_id || null
+        if (!observationId) throw new Error('BSK 未返回 observation_id')
+        await sleep(500)
+        const pressArgs = ['press', 'Enter', '--session', browser.sessionId, '--observation', observationId, '--json']
+        await runBsk(pressArgs, 20000)
+        submitError = null
+        break
+      } catch (error) {
+        submitError = error
+        const message = String(error?.message ?? error)
+        const retryable = /observation changed before this action|page frame changed|observation_required|control context/i.test(message)
+        if (!retryable) break
+        await sleep(700)
+      }
+    }
+    if (submitError) throw submitError
+    return { ok: true, provider, selector: usedSelector, submitted: true, observationId: observationId || undefined, at: nowIso() }
   }
 
   // -------------------------------------------------------------------------

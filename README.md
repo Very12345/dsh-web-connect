@@ -57,3 +57,9 @@
 - [index.js](index.js) — Host 插件：桥接 HTTP、调度台会话、工作区/浏览器工具、管理员路由
 - [client.js](client.js) — `shell.overlay` 悬浮助手 UI
 - [docs/DETAIL.md](docs/DETAIL.md) — 插件详情
+
+## 验证记录
+
+- Chrome ChatGPT：在 BSK 的 Chrome Agent Window 打开 `https://chatgpt.com/` 新建聊天，由调度台调用 `web_connect_browser(action=send)` 写入输入栏并回车；ChatGPT 回复后，`web_connect_browser(action=pull)` 成功解析出 4 轮 user/assistant 消息。
+- Edge DeepSeek：原对话上下文经 `web_connect_browser(action=pull)` 拉取成功。
+- BSK 实时页面需要 `sync → fill → sync → press(--observation)`，页面 DOM 变动时对未触发的 press 做有界重试；实现已按此修复并复测。
