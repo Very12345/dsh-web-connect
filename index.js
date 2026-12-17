@@ -140,8 +140,9 @@ const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地�
 2. 用 web_connect_workspaces 工具查看工作区、磁盘空间与偏好；按用户偏好、磁盘剩余空间和已有项目，选择已有项目或创建新工作区，并在其中创建/调度 DSH 会话（action=dispatch，传入 workspaceId/path、task）。
 3. 记住当前状态：固定调度会话、workspace 列表、创建的 sessionId 和阻塞点。需要时向网页端说明。
 4. 用户问浏览器里的原对话时，可用 web_connect_browser（action=pull）读取已选择的 ChatGPT/DeepSeek 标签页上下文；要主动把反馈写回网页输入栏时用 web_connect_browser（action=send，text=...）。
-5. 涉及删除、覆盖、密钥或大额资源消耗等动作先确认；只做用户要求范围内的工作。
-6. 不需要复述这些内部规则；对网页端就自然交流。`
+5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定 ChatGPT 浏览器对话，请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果>。请向用户汇报成果。")，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。
+6. 涉及删除、覆盖、密钥或大额资源消耗等动作先确认；只做用户要求范围内的工作。
+7. 不需要复述这些内部规则；对网页端就自然交流。`
 
 export function apply(ctx, rawConfig = {}) {
   const config = {
@@ -283,10 +284,47 @@ export function apply(ctx, rawConfig = {}) {
     return null
   }
 
+  let implementTriggerRunning = false
+  let lastImplementTriggerKey = ''
+
+  async function processImplementTrigger() {
+    if (implementTriggerRunning) return
+    implementTriggerRunning = true
+    try {
+      await sleep(1500)
+      let lastErr = null
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          const context = await pullBrowserContext()
+          const messages = Array.isArray(context.messages) ? context.messages.filter((m) => m && typeof m.text === 'string' && m.text.trim() !== '') : []
+          if (!context.url && !context.text) throw new Error('当前浏览器没有可读的对话')
+          const browser = state.browser || {}
+          if (context.url && browser.selected) {
+            state.browser.selected = { ...browser.selected, url: context.url, title: context.title || browser.selected.title, selectedAt: nowIso() }
+            saveState()
+          }
+          const nonce = (context.url || '') + '|' + (messages.length ? messages[messages.length - 1].text : context.text.slice(-300))
+          if (nonce === lastImplementTriggerKey) return
+          lastImplementTriggerKey = nonce
+          const transcript = messages.length > 0
+            ? messages.slice(-12).map((m) => `${m.role}: ${m.text}`).join(String.fromCharCode(10) + String.fromCharCode(10))
+            : context.text.slice(-16000)
+          addInboxMessage(`网页 AI 已确认用户要求在本机实现/执行当前对话中的任务。请阅读下面的对话上下文，按用户最新要求开始执行；完成后按规则把“本地已完成…”作为用户消息回写当前 ChatGPT 对话，再给出最终答复。` + String.fromCharCode(10, 10) + `对话标题：${context.title || '(无)'}` + String.fromCharCode(10) + `对话 URL：${context.url || '(无)'}` + String.fromCharCode(10, 10) + transcript, 'web-ai', { ackOutbox: true })
+          return
+        } catch (error) {
+          lastErr = error
+          await sleep(1500)
+        }
+      }
+      addInboxMessage(`网页 AI 请求执行当前对话中的本地任务，但插件无法读取浏览器中的当前对话：${String(lastErr?.message ?? lastErr)}。请让用户检查 Chrome 中是否打开了同一对话并重试。`, 'web-ai', { ackOutbox: true })
+    } finally {
+      implementTriggerRunning = false
+    }
+  }
+
   async function handlePublic(req, res) {
     const url = new URL(req.url || '/', `http://127.0.0.1:${config.bridgePort}`)
     const pathname = url.pathname
-
     if (pathname === '/healthz') {
       resJson(res, 200, { ok: true, service: 'web-connect', port: config.bridgePort, now: nowIso() })
       return
@@ -359,7 +397,13 @@ export function apply(ctx, rawConfig = {}) {
             message = next
           } catch { break }
         }
-        if (message.trim() !== '') addInboxMessage(message, 'web-ai', { ackOutbox: true })
+        const cleanMessage = message.trim()
+        if (cleanMessage === 'implement-request') {
+          resText(res, 200, '测试成功')
+          void processImplementTrigger()
+          return
+        }
+        if (cleanMessage !== '') addInboxMessage(cleanMessage, 'web-ai', { ackOutbox: true })
         resText(res, 200, '测试成功')
         return
       }

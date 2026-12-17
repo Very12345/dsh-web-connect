@@ -6,6 +6,6 @@
         bridgePort: 8787
         projectsRoot: 'D:\Code\Atomcode'
         dispatcherDir: 'D:\Code\Atomcode\Web Connect 调度台'
-        publicBaseUrl: 'https://eric-laptop.tailed3df1.ts.net'
+        publicBaseUrl: 'https://r.jina.ai/https://eric-laptop.tailed3df1.ts.net'
         bskPath: 'C:\Users\ernes\.local\bin\bsk.exe'
         browserScope: 'dsh-web-connect'

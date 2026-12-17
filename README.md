@@ -75,3 +75,20 @@
 - ChatGPT 联网工具在同一轮可能并行访问多个 URL：发送消息后应结束这一轮，下一轮再 poll，避免任务未完成先拿到旧回执。
 - ChatGPT 的跨对话记忆只保存“Web Connect 操作流程”，会明确拒绝把带密钥的桥接 URL 保存到长期记忆。因此全新对话仍需提供带密钥的 URL；如果希望每个新对话自动带 URL，可把它放入 ChatGPT 的 Custom Instructions 或某个 Project 的 instructions（这是账号设置，插件未自动修改）。
 - 已用两个 Chrome ChatGPT 窗口验证：工作对话通过路径接口发送任务，在本地创建 `D:\Code\Atomcode\web-connect-chatgpt-task\remote-ok.txt`（内容：`ChatGPT 远程控制成功`）；新对话只记得流程，会向用户索要带密钥的 URL。
+
+## 全流程实测：新对话里自然提实现 → 本地执行 → 模拟用户消息回写
+
+已验证的完整流程（2026-12-17）：
+
+1. 在 ChatGPT 的 **Custom Instructions** 中写入 Web Connect 执行说明和固定触发 URL：
+   `https://r.jina.ai/https://<machine>.ts.net/web-connect/<secret>/gpt/send/implement-request`
+2. 用户在全新 ChatGPT 对话里先正常讨论方案；当用户明确说“那你给我实现一个吧”时，ChatGPT 实际调用联网工具访问固定触发 URL，返回“测试成功”。
+3. 插件收到 `implement-request` 后，通过 BSK 读取 Chrome 当前 ChatGPT 对话的 DOM，把标题、URL、最近消息转发给本地固定调度台。
+4. 调度台创建/验证本地文件；完成后调用 `web_connect_browser(action=send)`，把“本地已完成：……”作为一条用户消息写回同一个 ChatGPT 对话。
+5. 用户刷新后看到该用户消息和 ChatGPT 对成果的总结；实测文件为 `D:\Code\Atomcode\web-connect-e2e\trigger-demo.html`，刷新后消息仍在。
+
+注意：
+
+- 当前 `publicBaseUrl` 使用 Jina Reader 代理前缀 `https://r.jina.ai/`。ChatGPT 的联网工具对直连 Tailscale Funnel 的域名/端口多次返回 `URL is not accessible via this tool`；经 Jina 代理后可用。Jina 会看到被代理的 URL 和消息，测试结束后建议重置 Web Connect 密钥并同步更新 Custom Instructions。
+- ChatGPT 的模型有时会只口头声称“已尝试联网”而实际没有调用工具，或自己拼接长 URL 失败；固定短触发 URL + 本地读对话上下文避免了让 ChatGPT 自行对中文长任务做 URL 编码。
+- 触发后本地读取的是 Chrome 当前打开的该 ChatGPT 对话；手机同一账号打开同一对话时内容一致（刷新后同步）。若手机另开新对话，需要 Chrome 也切到该对话（当前尚未实现自动跟随账号最新对话）。
