@@ -1,0 +1,42 @@
+{
+  "name": "dsh-web-connect",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web Connect — bridge web ChatGPT/DeepSeek (fetch only) with a local DSH dispatcher, workspaces, files and browser tabs.",
+  "type": "module",
+  "main": "index.js",
+  "license": "MIT",
+  "author": "Very12345",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.3",
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,11 @@
+# Web Connect —— 让网页 ChatGPT / DeepSeek 与本地 DSH 调度台、工作区、文件交互
+- insert:
+    - id: web-connect
+      name: dsh-web-connect
+      config:
+        bridgePort: 8787
+        projectsRoot: 'D:\Code\Atomcode'
+        dispatcherDir: 'D:\Code\Atomcode\Web Connect 调度台'
+        publicBaseUrl: 'https://eric-laptop.tailed3df1.ts.net'
+        bskPath: 'C:\Users\ernes\.local\bin\bsk.exe'
+        browserScope: 'dsh-web-connect'

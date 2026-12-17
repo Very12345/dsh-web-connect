@@ -1,0 +1,59 @@
+# dsh-web-connect
+
+**让网页版 ChatGPT / DeepSeek 直接驱动本地 DSH**：网页 AI 只需要 `fetch`（GET），插件在 DSH 中提供一个悬浮助手，把网页对话接入一个固定的本地调度会话和固定工作区。
+
+## 功能
+
+- **带密钥的 GET 桥接**：每台机器首次运行生成并持久化密钥，提示词包含密钥；旧密钥可通过悬浮助手「重置密钥」作废。
+- **固定调度台**：首次打开助手时创建长期工作区 `Web Connect 调度台` 和固定会话；网页消息排队进入该会话，调度台最终回复自动转发回网页端。
+- **工作区调度工具**：调度会话可用 `web_connect_workspaces` 查看磁盘/已有工作区、创建并注册工作区、在某个工作区中创建 DSH 会话并投入任务。
+- **图片 / Markdown / 文件回传**：`web_connect_reply` 把本地文件复制成带密钥的 GET 资源，回复 Markdown 自动带图片或下载链接；网页端通过 GET 拉取。
+- **长轮询与重试**：回复在下一条网页消息到达前会重复返回，fetch 超时或解析失败后重试不会丢回复；支持 JSON 与 `format=text` 纯文本兜底。
+- **浏览器对话桥接**：通过本机已安装的 BrowserSkill（`bsk`）选择已连接的 Chrome/Edge，列出用户标签页，只接受 ChatGPT/DeepSeek 同源对话；在 Agent Window 打开同一 URL、拉取上下文送入调度台，并可把反馈写入网页输入框后回车发送。调度会话也有 `web_connect_browser` 工具（status / pull / send）。
+
+## 安装
+
+本插件是 DSH bundle，可在 **Plugins** 页面通过本地目录安装 `D:\Code\Atomcode\dsh-web-connect`，或使用 `plugin_manager install_bundle`。
+
+`cordis.patch.yml` 中默认配置：
+
+- `bridgePort: 8787`（本地桥接端口，当前机器由 Tailscale Funnel 暴露）
+- `publicBaseUrl: https://eric-laptop.tailed3df1.ts.net`
+- `projectsRoot: D:\Code\Atomcode`
+- `dispatcherDir: D:\Code\Atomcode\Web Connect 调度台`
+- `bskPath: C:\Users\ernes\.local\bin\bsk.exe`
+- `browserScope: dsh-web-connect`
+
+换机器时修改这些值。`publicBaseUrl` 留空时会尝试从本机 Tailscale 状态/Funnel 自动识别，否则退回本地 `http://127.0.0.1:<port>`。
+
+## 使用
+
+1. 在 DSH 页面右下角点击 **Web Connect** 打开悬浮助手。
+2. 复制「给网页 AI 的带密钥提示词」，粘贴到支持 fetch 的网页 ChatGPT / DeepSeek。
+3. 网页 AI 发送握手消息后，本地固定调度台收到消息并自动把最终回复回传。
+4. 如需调度本地工作区，调度台可自行调用 `web_connect_workspaces`；网页端可询问创建的 sessionId、进展、文件链接。
+5. 在悬浮助手的浏览器区域选择渠道、浏览器和同源标签页，点击「定位原对话并拉取上下文」；之后可在输入栏写入反馈并发送到网页。
+
+## 协议
+
+公开 GET 入口格式：`https://<publicBase>/web-connect/<secret>/gpt`。也支持旧式 `/gpt?key=<secret>&message=...`。
+
+- 发消息：`?from=web-ai&message=<URL 编码>` → `测试成功`
+- 轮询回复：`?poll=1&wait=5`（最长 25 秒） → JSON `{ok:true,messages:[{id,text,at,attachments}]}`
+- 纯文本兜底：`?poll=1&wait=5&format=text` → `NO_MESSAGE` 或回复正文
+- 附件：`/web-connect/<secret>/asset/<assetId>`
+
+管理员接口（DSH 同源、需要登录会话）：`/api/web-connect/status`、`preferences`、`reset`、`browsers`、`browser/connect`、`browser/tabs`、`browser/select`、`browser/pull`、`browser/send`。
+
+## 已知边界
+
+- 浏览器自动化依赖 BrowserSkill 扩展与守护进程（`bsk`）；需要先在 Chrome/Edge 中连接扩展。
+- ChatGPT 的页面访问受当前网络/登录环境影响；插件按同源校验并交给已登录浏览器标签页处理，不保存 Cookie 或密码。
+- 网页端只使用 GET，单条 URL 不宜过长（建议 < 6000 字符），长内容请分条发送；本地回传附件走独立 GET 资源。
+- 本地调度台使用 DSH 当前默认模型和权限预设；远程请求不会绕开 DSH 的审批/权限机制。
+
+## 源码
+
+- [index.js](index.js) — Host 插件：桥接 HTTP、调度台会话、工作区/浏览器工具、管理员路由
+- [client.js](client.js) — `shell.overlay` 悬浮助手 UI
+- [docs/DETAIL.md](docs/DETAIL.md) — 插件详情
