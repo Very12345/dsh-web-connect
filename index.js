@@ -286,18 +286,24 @@ export function apply(ctx, rawConfig = {}) {
 
   let implementTriggerRunning = false
   let lastImplementTriggerKey = ''
-
   async function processImplementTrigger() {
     if (implementTriggerRunning) return
     implementTriggerRunning = true
     try {
       await sleep(1500)
+      if (state.browser?.selected?.provider === 'chatgpt') {
+        try { await refreshAndFollowLatestChatGpt() } catch { /* retry/pull below reports the real failure */ }
+      }
       let lastErr = null
       for (let attempt = 0; attempt < 10; attempt += 1) {
         try {
+          if (attempt === 4 && state.browser?.selected?.provider === 'chatgpt') {
+            try { await refreshAndFollowLatestChatGpt() } catch { /* keep retrying */ }
+          }
           const context = await pullBrowserContext()
           const messages = Array.isArray(context.messages) ? context.messages.filter((m) => m && typeof m.text === 'string' && m.text.trim() !== '') : []
           if (!context.url && !context.text) throw new Error('当前浏览器没有可读的对话')
+          if (context.provider === 'chatgpt' && messages.length === 0) throw new Error('等待 ChatGPT 对话内容加载')
           const browser = state.browser || {}
           if (context.url && browser.selected) {
             state.browser.selected = { ...browser.selected, url: context.url, title: context.title || browser.selected.title, selectedAt: nowIso() }
@@ -398,7 +404,7 @@ export function apply(ctx, rawConfig = {}) {
           } catch { break }
         }
         const cleanMessage = message.trim()
-        if (cleanMessage === 'implement-request') {
+        if (cleanMessage === 'implement-request' || cleanMessage.startsWith('implement-request/')) {
           resText(res, 200, '测试成功')
           void processImplementTrigger()
           return
@@ -889,6 +895,18 @@ export function apply(ctx, rawConfig = {}) {
     return { title: document.title, url: location.href, messages, text: text.slice(0, 60000) };
   })()`
 
+  const CHATGPT_PAGE_STATE_EXPR = `(() => {
+    const heading = [...document.querySelectorAll('span')].find((e) => e.children.length === 0 && (e.textContent || '').trim() === 'Recents' && e.getBoundingClientRect().width > 0);
+    const links = [...document.querySelectorAll('a[href^="/c/"]')];
+    const recents = heading ? links.filter((a) => heading.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING) : links;
+    return {
+      url: location.href,
+      title: document.title,
+      ready: document.readyState,
+      recents: recents.slice(0, 12).map((a) => ({ href: a.getAttribute('href'), title: (a.innerText || '').trim().replaceAll(String.fromCharCode(10), ' ').slice(0, 120) }))
+    };
+  })()`
+
   async function pullBrowserContext() {
     const browser = state.browser || {}
     if (!browser.sessionId || !browser.selected) throw new Error('还没有选择网页对话')
@@ -908,6 +926,50 @@ export function apply(ctx, rawConfig = {}) {
       text: String(value?.text || '').trim(),
       at: nowIso(),
     }
+  }
+
+  async function readChatGptPageState() {
+    const browser = state.browser || {}
+    if (!browser.sessionId) throw new Error('还没有连接浏览器')
+    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '60'], 25000) } catch { /* evaluate reports the real failure */ }
+    const result = await runBsk(['evaluate', '--session', browser.sessionId, '--json', '--unverified', '--timeout', '20s', CHATGPT_PAGE_STATE_EXPR], 30000)
+    return result?.value ?? result
+  }
+
+  async function openBskTab(url) {
+    const browser = state.browser || {}
+    if (!browser.sessionId) throw new Error('还没有连接浏览器')
+    let synced = null
+    try { synced = await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '60'], 25000) } catch { /* try open without observation */ }
+    const args = ['open', url, '--session', browser.sessionId, '--json', '--timeout-ms', '30000', '--max-tokens', '60']
+    if (synced?.observation_id) args.push('--observation', synced.observation_id)
+    return await runBsk(args, 45000)
+  }
+
+  async function refreshAndFollowLatestChatGpt() {
+    const browser = state.browser || {}
+    if (!browser.sessionId || browser.selected?.provider !== 'chatgpt') return null
+    const before = await readChatGptPageState().catch(() => null)
+    const currentUrl = before?.url && before.url.startsWith('https://chatgpt.com/') ? before.url : 'https://chatgpt.com/'
+    // Reload the local agent tab so the account-level Recents sidebar picks up
+    // a conversation that was just created on the phone.
+    try { await openBskTab(currentUrl) } catch { /* navigation may time out while still loading */ }
+    await sleep(2500)
+    let after = null
+    let latest = null
+    for (let i = 0; i < 6; i += 1) {
+      after = await readChatGptPageState().catch(() => null)
+      if (after && Array.isArray(after.recents) && after.recents.length > 0) { latest = after.recents[0]; break }
+      await sleep(1500)
+    }
+    if (!latest) return null
+    let currentPath = ''
+    try { currentPath = new URL(after.url).pathname } catch { /* ignore */ }
+    if (latest.href && currentPath !== latest.href) {
+      try { await openBskTab('https://chatgpt.com' + latest.href) } catch { /* pullBrowserContext retries below */ }
+      await sleep(3000)
+    }
+    return latest
   }
 
   function forwardContext(context) {

@@ -91,4 +91,6 @@
 
 - 当前 `publicBaseUrl` 使用 Jina Reader 代理前缀 `https://r.jina.ai/`。ChatGPT 的联网工具对直连 Tailscale Funnel 的域名/端口多次返回 `URL is not accessible via this tool`；经 Jina 代理后可用。Jina 会看到被代理的 URL 和消息，测试结束后建议重置 Web Connect 密钥并同步更新 Custom Instructions。
 - ChatGPT 的模型有时会只口头声称“已尝试联网”而实际没有调用工具，或自己拼接长 URL 失败；固定短触发 URL + 本地读对话上下文避免了让 ChatGPT 自行对中文长任务做 URL 编码。
-- 触发后本地读取的是 Chrome 当前打开的该 ChatGPT 对话；手机同一账号打开同一对话时内容一致（刷新后同步）。若手机另开新对话，需要 Chrome 也切到该对话（当前尚未实现自动跟随账号最新对话）。
+- 自动跟随最新对话：收到 `implement-request` 后，插件会先重新加载本机 Chrome 的 ChatGPT 窗口，刷新账号侧栏的 Recents，取 `Recents` 标题后的第一条会话链接（最新会话），导航本机 Chrome 到该会话，再读取上下文。因此手机（同账号）新建一条对话并说“给我实现一个”时，本机 Chrome 即使原来停在旧对话或首页也会自动切到新对话。
+- 2026-12-17 实测：手机窗口新建会话 `6b23fce6...` / `6b240142...`；本机 Chrome 从旧对话或 `/` 自动切到新会话，读取到新会话消息，创建 `phone-newchat.html`、`phone-follow-final.html`，并把“本地已完成…”写回新会话；手机窗口刷新后看到了完成消息和 ChatGPT 总结。
+- 限制：本地 Chrome 必须登录同一个 ChatGPT 账号，且“最新会话”按 Recents 第一项判断；如果同一账号同时有其他更晚更新的会话在跑，可能跟错。自动跟随会增加约 20–40 秒的加载/切换延迟。
