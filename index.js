@@ -6,6 +6,7 @@ import crypto from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ChromeBrowser } from './browser.js'
+import { CHATGPT_EXTRACT as CHATGPT_RICH_EXTRACT } from './extractors.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -134,14 +135,14 @@ const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地�
 - 网页 AI 只能通过带密钥的 GET 链接发消息和轮询回复；插件负责把网页消息送入本会话。
 - 你每一轮最终的助手文本会自动作为回复转发回网页端。因此正常情况下直接输出最终答复即可，不要重复调用 web_connect_reply。
 - 如果需要在回复中附带图片、Markdown 文档或其他文件，请使用 web_connect_reply 工具，提供 text（Markdown 正文）和 files（本地文件路径数组）。工具会把文件复制成带密钥的 GET 资源 URL，并把 Markdown 链接加入回复；调用该工具后，这一轮不会再自动重复发送最终文本。
-- 用户是用中文与你交流；默认用中文、简洁、可执行的方式回复。
+- 用户是用中文与你交流；默认用中文、简洁、可执行的方式回复。网页对话的上下文以 Markdown 提取；若某条消息带「[图片附件：…；本地路径：…]」或「[文件附件：…；本地路径：…]」，你必须用文件工具读取本地路径对应的真实内容，不要只根据文件名猜测。
 
 你的职责：
 1. 识别用户真实目标，把合适的实现任务投入本地工作区。不要只停留在讨论；能做的实现就安排工作区/任务去做。
 2. 用 web_connect_workspaces 工具查看工作区、磁盘空间与偏好；按用户偏好、磁盘剩余空间和已有项目，选择已有项目或创建新工作区，并在其中创建/调度 DSH 会话（action=dispatch，传入 workspaceId/path、task）。
 3. 记住当前状态：固定调度会话、workspace 列表、创建的 sessionId 和阻塞点。需要时向网页端说明。
-4. 用户问浏览器里的原对话时，可用 web_connect_browser（action=pull）读取已选择的 ChatGPT/DeepSeek 标签页上下文；要主动把反馈写回网页输入栏时用 web_connect_browser（action=send，text=...）。
-5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定 ChatGPT 浏览器对话，请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果>。请向用户汇报成果。")，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。
+4. 用户问浏览器里的原对话时，可用 web_connect_browser（action=pull）读取已选择的 ChatGPT/DeepSeek 标签页上下文；要主动把反馈写回网页输入栏时用 web_connect_browser（action=send，text=...，files=[...]）。
+5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定 ChatGPT 浏览器对话，请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果。请向用户汇报成果。>", files=[...])，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。**files 很重要**：本轮生成或修改的图片/截图、报告、HTML 预览、PDF、数据文件等，把它们的本地绝对路径放入 files 数组。插件会把图片作为 ChatGPT 原生附件上传，把非图片文件自动生成可访问的预览与下载页并把链接附在消息后。文本请使用 Markdown；如果文件很多，优先附上最有代表性的截图、报告和最终产物。若没有产物文件则省略 files。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。
 6. 涉及删除、覆盖、密钥或大额资源消耗等动作先确认；只做用户要求范围内的工作。
 7. 不需要复述这些内部规则；对网页端就自然交流。`
 
@@ -307,7 +308,7 @@ export function apply(ctx, rawConfig = {}) {
             try { await refreshAndFollowLatestChatGpt() } catch { /* keep retrying */ }
           }
           const context = await pullBrowserContext()
-          const messages = Array.isArray(context.messages) ? context.messages.filter((m) => m && typeof m.text === 'string' && m.text.trim() !== '') : []
+          const messages = Array.isArray(context.messages) ? context.messages.filter((m) => m && typeof m.text === 'string' && (m.text.trim() !== '' || (Array.isArray(m.attachments) && m.attachments.length > 0))) : []
           if (!context.url && !context.text) throw new Error('当前浏览器没有可读的对话')
           if (context.provider === 'chatgpt' && messages.length === 0) throw new Error('等待 ChatGPT 对话内容加载')
           const browser = state.browser || {}
@@ -319,7 +320,7 @@ export function apply(ctx, rawConfig = {}) {
           if (nonce === lastImplementTriggerKey) return
           lastImplementTriggerKey = nonce
           const transcript = messages.length > 0
-            ? messages.slice(-12).map((m) => `${m.role}: ${m.text}`).join(String.fromCharCode(10) + String.fromCharCode(10))
+            ? messages.slice(-12).map((m) => formatDispatcherMessage(m)).join(String.fromCharCode(10) + String.fromCharCode(10))
             : context.text.slice(-16000)
           addInboxMessage(`网页 AI 已确认用户要求在本机实现/执行当前对话中的任务。请阅读下面的对话上下文，按用户最新要求开始执行；完成后按规则把“本地已完成…”作为用户消息回写当前 ChatGPT 对话，再给出最终答复。` + String.fromCharCode(10, 10) + `对话标题：${context.title || '(无)'}` + String.fromCharCode(10) + `对话 URL：${context.url || '(无)'}` + String.fromCharCode(10, 10) + transcript, 'web-ai', { ackOutbox: true })
           return
@@ -886,19 +887,95 @@ export function apply(ctx, rawConfig = {}) {
     };
   })()`
 
+  function attachmentMessageLine(item) {
+    const label = item.type === 'image' ? '图片附件' : '文件附件'
+    let line = `[${label}：${item.name || '未命名'}`
+    if (item.localPath) line += `；本地路径：${item.localPath}`
+    if (item.size) line += `；大小：${item.size} 字节`
+    if (item.error) line += `；下载失败：${item.error}`
+    line += ']'
+    return line
+  }
+
+  function formatDispatcherMessage(message) {
+    const lines = [`${message.role}: ${message.text}`]
+    if (Array.isArray(message.attachments)) {
+      for (const item of message.attachments) lines.push(attachmentMessageLine(item))
+    }
+    return lines.join(String.fromCharCode(10))
+  }
+
+  function uniqueDestination(dir, name) {
+    let dest = path.join(dir, name)
+    if (!fs.existsSync(dest)) return dest
+    const ext = path.extname(name)
+    const base = name.slice(0, name.length - ext.length)
+    let index = 1
+    while (fs.existsSync(dest)) dest = path.join(dir, `${base}-${index++}${ext}`)
+    return dest
+  }
+
+  function extensionForImageMime(mime) {
+    const value = String(mime || '').toLowerCase()
+    if (value.includes('jpeg') || value.includes('jpg')) return '.jpg'
+    if (value.includes('webp')) return '.webp'
+    if (value.includes('gif')) return '.gif'
+    if (value.includes('svg')) return '.svg'
+    if (value.includes('bmp')) return '.bmp'
+    return '.png'
+  }
+
+  async function materializeInboundAttachments(page, context) {
+    const result = { ...context, messages: (context.messages || []).map((message) => ({ ...message, attachments: Array.isArray(message.attachments) ? message.attachments.map((item) => ({ ...item })) : [] })) }
+    const items = []
+    for (const message of result.messages) for (const item of message.attachments) items.push(item)
+    if (items.length === 0) return result
+    const stamp = nowIso().replace(/[:.]/g, '-')
+    const dir = path.join(stateDir, 'inbox', stamp + '-' + Math.random().toString(36).slice(2, 8))
+    fs.mkdirSync(dir, { recursive: true })
+    for (const item of items) {
+      try {
+        if (item.type === 'image') {
+          if (!item.src) throw new Error('图片没有可用的 src')
+          const bytes = await chrome.imageBytes(page.id, item.src)
+          if (!bytes.buffer || bytes.size > 30 * 1024 * 1024) throw new Error('图片超过 30MB 或为空')
+          const rawBase = path.basename(String(item.name || 'image'))
+          const stem = rawBase.slice(0, rawBase.length - path.extname(rawBase).length) || 'image'
+          const name = sanitizeName(stem + extensionForImageMime(bytes.mime))
+          const dest = uniqueDestination(dir, name)
+          fs.writeFileSync(dest, bytes.buffer)
+          item.localPath = dest
+          item.size = bytes.size
+          item.mime = bytes.mime || undefined
+        } else if (item.type === 'file') {
+          const downloaded = await chrome.downloadDocumentAttachment(page.id, item.name, dir)
+          if (downloaded.size > 50 * 1024 * 1024) throw new Error('文件超过 50MB')
+          const name = sanitizeName(path.basename(String(item.name || 'attachment')))
+          const dest = uniqueDestination(dir, name)
+          fs.writeFileSync(dest, Buffer.from(downloaded.b64, 'base64'))
+          item.localPath = dest
+          item.size = downloaded.size
+        }
+      } catch (error) {
+        item.error = String(error?.message || error)
+      }
+    }
+    return result
+  }
+
   async function pullBrowserContext() {
     const browser = state.browser || {}
     const provider = browser.selected?.provider || 'chatgpt'
     if (provider !== 'deepseek' && provider !== 'chatgpt') throw new Error(`暂不支持的网页渠道：${provider}`)
     const page = await ensureSelectedPage(provider)
-    const expression = provider === 'deepseek' ? DEEPSEEK_EXTRACT : CHATGPT_EXTRACT
-    const value = await chrome.evaluate(page.id, expression, 35000)
+    const expression = provider === 'deepseek' ? DEEPSEEK_EXTRACT : CHATGPT_RICH_EXTRACT
+    const value = await chrome.evaluate(page.id, expression, 45000)
     const after = (await chrome.getPage(page.id)) || page
     if (state.browser?.selected) {
       state.browser.selected = { ...state.browser.selected, url: value?.url || after.url || '', title: value?.title || after.title || state.browser.selected.title || '' }
       saveState()
     }
-    return {
+    const context = {
       provider,
       title: value?.title || after.title || state.browser?.selected?.title || '',
       url: value?.url || after.url || '',
@@ -906,6 +983,7 @@ export function apply(ctx, rawConfig = {}) {
       text: String(value?.text || '').trim(),
       at: nowIso(),
     }
+    return await materializeInboundAttachments(page, context)
   }
 
   async function readChatGptPageState() {
@@ -958,21 +1036,139 @@ export function apply(ctx, rawConfig = {}) {
     return { selected: state.browser.selected, openError: null }
   }
 
-  async function sendToWebChat(text) {
-    if (typeof text !== 'string' || text.trim() === '') throw new Error('发送内容为空')
+  function htmlEscape(value) {
+    return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  }
+
+  function formatFileSize(bytes) {
+    if (!Number.isFinite(bytes)) return ''
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  }
+
+  async function resolveHumanBase() {
+    if (typeof config.directBaseUrl === 'string' && config.directBaseUrl.trim() !== '') return config.directBaseUrl.trim().replace(/\/+$/, '')
+    const base = await resolvePublicBase()
+    const jinaPrefix = 'https://r.jina.ai/'
+    if (String(base).startsWith(jinaPrefix)) {
+      const direct = String(base).slice(jinaPrefix.length)
+      if (/^https?:\/\//i.test(direct)) return direct.replace(/\/+$/, '')
+    }
+    return String(base).replace(/\/+$/, '')
+  }
+
+  function publishAssetCopy(source, humanBase) {
+    const stat = fs.statSync(source)
+    fs.mkdirSync(assetsDir, { recursive: true })
+    const assetId = `a${state.nextAssetId++}`
+    const name = sanitizeName(path.basename(source))
+    const storedFile = path.join(assetsDir, `${assetId}-${name}`)
+    fs.copyFileSync(source, storedFile)
+    const mediaType = mediaTypeFor(name)
+    state.assets[assetId] = { id: assetId, name, mediaType, bytes: stat.size, file: storedFile, createdAt: nowIso() }
+    return { assetId, name, mediaType, bytes: stat.size, url: `${humanBase}/web-connect/${state.secret}/asset/${assetId}` }
+  }
+
+  async function createArtifactBundle({ summary, filePaths }) {
+    const humanBase = await resolveHumanBase()
+    const records = []
+    for (const source of filePaths) {
+      let stat
+      try { stat = fs.statSync(source) } catch { continue }
+      if (!stat.isFile()) continue
+      records.push(publishAssetCopy(source, humanBase))
+    }
+    if (records.length === 0) throw new Error('没有可发布的产物文件')
+    const cards = records.map((record) => {
+      const type = String(record.mediaType || '')
+      const safeName = htmlEscape(record.name)
+      const safeUrl = htmlEscape(record.url)
+      let preview = ''
+      if (type.startsWith('image/')) preview = `<img src="${safeUrl}" alt="${safeName}">`
+      else if (type === 'application/pdf') preview = `<iframe src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
+      else if (type.startsWith('text/html')) preview = `<iframe sandbox="allow-scripts allow-same-origin" src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
+      return `<section class="wc-card"><div class="wc-card-head"><strong>${safeName}</strong><span>${htmlEscape(formatFileSize(record.bytes))}</span></div>${preview}<div class="wc-actions"><a href="${safeUrl}" target="_blank" rel="noopener">打开预览</a><a href="${safeUrl}" download="${safeName}">下载文件</a></div></section>`
+    }).join('')
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Web Connect 本地产物</title><style>
+      :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#e5edf8;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.55}
+      main{width:min(920px,100% - 28px);margin:0 auto;padding:28px 0 48px}h1{font-size:24px;margin:0 0 8px}.lead{margin:0 0 22px;color:#9fb0c8;white-space:pre-wrap;word-break:break-word}
+      .wc-card{border:1px solid #2b3a52;border-radius:14px;background:#111c2e;padding:14px;margin:14px 0}.wc-card-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}.wc-card-head span{color:#8fa3bd;font-size:12px}
+      .wc-card img{display:block;max-width:100%;height:auto;border-radius:10px;margin:8px 0 12px;background:#0b1220}iframe{width:100%;border:1px solid #2b3a52;border-radius:10px;background:#fff}
+      .wc-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}a{color:#8ec5ff;text-decoration:none;border:1px solid #2b4f78;border-radius:8px;padding:6px 10px;font-size:13px}a:hover{background:#172b45}
+      .foot{margin-top:24px;color:#7388a3;font-size:12px}
+    </style></head><body><main><h1>Web Connect 本地产物</h1><p class="lead">${htmlEscape(summary || '')}</p>${cards}<p class="foot">此页面由 Web Connect 自动生成，包含带密钥的临时文件链接。</p></main></body></html>`
+    fs.mkdirSync(assetsDir, { recursive: true })
+    const pageId = `p${state.nextAssetId++}`
+    const fileName = `web-connect-artifacts-${pageId}.html`
+    const storedFile = path.join(assetsDir, fileName)
+    fs.writeFileSync(storedFile, html, 'utf8')
+    state.assets[pageId] = { id: pageId, name: fileName, mediaType: 'text/html; charset=utf-8', bytes: Buffer.byteLength(html), file: storedFile, createdAt: nowIso() }
+    saveState()
+    return { url: `${humanBase}/web-connect/${state.secret}/asset/${pageId}`, records }
+  }
+
+  async function sendToWebChat(text, filePaths = []) {
+    const rawText = typeof text === 'string' ? text.trim() : ''
+    const fileInputs = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item.trim() !== '') : []
+    if (rawText === '' && fileInputs.length === 0) throw new Error('发送内容为空')
     const browser = state.browser || {}
     const provider = browser.selected?.provider
     if (!provider) throw new Error('还没有选择网页对话')
     if (provider !== 'chatgpt' && provider !== 'deepseek') throw new Error(`暂不支持的网页渠道：${provider}`)
+    const resolvedFiles = []
+    for (const rawPath of fileInputs) {
+      const source = path.isAbsolute(rawPath) ? rawPath : path.resolve(state.preferences.projectsRoot, rawPath)
+      let stat
+      try { stat = fs.statSync(source) } catch { throw new Error(`要发送的文件不存在：${source}`) }
+      if (!stat.isFile()) throw new Error(`要发送的路径不是文件：${source}`)
+      if (stat.size > 50 * 1024 * 1024) throw new Error(`要发送的文件超过 50MB：${source}`)
+      if (stat.size === 0) throw new Error(`要发送的文件为空：${source}`)
+      resolvedFiles.push({ source, stat, name: path.basename(source), mediaType: mediaTypeFor(path.basename(source)) })
+    }
     const page = await ensureSelectedPage(provider)
-    await chrome.fillComposer(page.id, text)
+    const images = resolvedFiles.filter((item) => provider === 'chatgpt' && isImageType(item.mediaType) && item.stat.size <= 25 * 1024 * 1024)
+    const otherFiles = resolvedFiles.filter((item) => !images.includes(item))
+    let uploadedImages = []
+    let imageUploadError = null
+    if (images.length > 0) {
+      try {
+        await chrome.attachFiles(page.id, images.map((item) => item.source))
+        uploadedImages = images
+      } catch (error) {
+        imageUploadError = String(error?.message || error)
+        otherFiles.push(...images)
+      }
+    }
+    let finalText = rawText || '本地已完成，产物见附件和预览链接。'
+    let artifactUrl = null
+    let artifactLinks = ''
+    let artifactError = null
+    if (otherFiles.length > 0) {
+      try {
+        const bundle = await createArtifactBundle({ summary: rawText, filePaths: [...otherFiles, ...uploadedImages].map((item) => item.source) })
+        artifactUrl = bundle.url
+        artifactLinks = bundle.records.filter((record) => !String(record.mediaType || '').startsWith('image/')).map((record) => `${record.name}: ${record.url}`).join(String.fromCharCode(10))
+      } catch (error) { artifactError = String(error?.message || error) }
+    }
+    if (artifactUrl) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}本地产物预览与下载：${artifactUrl}${artifactLinks ? String.fromCharCode(10) + artifactLinks : ''}`
+    if (artifactError) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}（部分产物预览页生成失败：${artifactError}）`
+    if (imageUploadError) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}（图片原生上传失败，已尝试放入预览页：${imageUploadError}）`
+    await chrome.fillComposer(page.id, finalText)
     await sleep(1200)
     const after = (await chrome.getPage(page.id)) || page
     if (state.browser?.selected) {
       state.browser.selected = { ...state.browser.selected, url: after.url || state.browser.selected.url || '', title: after.title || state.browser.selected.title || '', selectedAt: nowIso() }
       saveState()
     }
-    return { ok: true, provider, method: 'cdp', submitted: true, at: nowIso() }
+    return {
+      ok: true, provider, method: 'cdp', submitted: true,
+      attachments: uploadedImages.map((item) => item.name),
+      artifactUrl: artifactUrl || undefined,
+      artifactError: artifactError || undefined,
+      imageUploadError: imageUploadError || undefined,
+      at: nowIso(),
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1036,12 +1232,13 @@ export function apply(ctx, rawConfig = {}) {
 
   registerTool({
     name: 'web_connect_browser',
-    description: 'Web Connect 调度台与已选择网页浏览器对话交互。status 查看当前绑定；pull 从已选择的 ChatGPT/DeepSeek 原对话拉取上下文；send 把 text 写入网页对话输入框并回车发送（模拟用户）。',
+    description: 'Web Connect 调度台与已选择网页浏览器对话交互。status 查看当前绑定；pull 读取当前对话的 Markdown 上下文，并把图片/文件附件下载到本地路径后回传；send 把 text（支持 Markdown 文本）和可选的 files 作为用户消息发送回网页：图片（png/jpg/webp/gif）会原生上传到 ChatGPT 对话，其他文件自动生成可访问的预览与下载页并把链接附在消息末尾。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['status', 'pull', 'send'], description: '操作类型。' },
-        text: { type: 'string', description: 'send 时要写入网页输入栏并发送的文本。' },
+        text: { type: 'string', description: 'send 时要写入网页输入栏并发送的文本（支持 Markdown）。' },
+        files: { type: 'array', items: { type: 'string' }, description: 'send 时附带的本地文件路径数组。图片会被原生上传；其他文件会生成远程预览/下载页。' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -1060,7 +1257,7 @@ export function apply(ctx, rawConfig = {}) {
         saveState()
         return { ok: true, ...context }
       }
-      if (action === 'send') return sendToWebChat(args?.text)
+      if (action === 'send') return sendToWebChat(args?.text, args?.files)
       throw new Error(`未知 action：${action}`)
     },
   })
@@ -1169,5 +1366,5 @@ export function apply(ctx, rawConfig = {}) {
     forwardContext(context)
     return { context: { ...context, text: context.text.slice(0, 4000), totalChars: context.text.length } }
   })
-  registerAdmin('browser/send', 'POST', async (body) => sendToWebChat(body?.text))
+  registerAdmin('browser/send', 'POST', async (body) => sendToWebChat(body?.text, body?.files))
 }

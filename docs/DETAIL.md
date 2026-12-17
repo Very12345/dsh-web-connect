@@ -26,3 +26,13 @@
 - 附件只会通过 `web_connect_reply` 显式提供的本地文件生成 GET 资源，不会按任意路径对外提供目录读取。
 - 浏览器控制使用插件自有的独立 Chrome/Edge 配置目录，通过本机 127.0.0.1 的 DevTools 端口控制；不使用 BrowserSkill/BSK，不保存网页密码，也不读取浏览器凭据。
 - 远程消息不能绕过 DSH 的权限/审批策略；涉及覆盖、删除、密钥和资源消耗的动作由本地调度台按 DSH 规则处理。
+
+## 富媒体与附件（0.3.0）
+
+- 入站：ChatGPT 的助手消息按渲染后的 DOM 转为 Markdown（标题、列表、代码块、表格、链接、粗体等），用户消息保留原文。
+- 入站附件：解析用户消息里的图片按钮（`img[src]`）和文档卡片（`aria-label` 文件名）；图片从 data/blob/http 地址读取字节，文档打开预览并抓取下载 blob，保存到 `%USERPROFILE%\.dsh\web-connect\inbox\<时间戳>-<随机>\`，再把本地路径写进发给调度台的上下文。
+- 出站：`web_connect_browser(action="send", text="...", files=[...])`。
+  - png/jpg/webp/gif 图片通过 CDP `DOM.setFileInputFiles` 附到 ChatGPT 输入框，随消息原生上传；
+  - 其他文件（HTML/PDF/CSV/TXT/ZIP…）复制为带密钥的产物链接，生成 `Web Connect 本地产物` 预览页（HTML/PDF 可 iframe 预览，图片内嵌），并把预览页和文件直链附在消息末尾；
+  - 网页端链接使用直连入口（自动去掉 Jina 代理前缀），供手机/浏览器直接打开。
+- ChatGPT ProseMirror 对 `Input.insertText` 可能延迟返回；发送前会轮询确认文本已进入输入框，等到发送按钮可用并点击，再确认输入框已清空后才报告成功，避免“文本留在输入框里却返回成功”。

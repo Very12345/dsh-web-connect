@@ -9,6 +9,7 @@
 - **工作区调度工具**：调度会话可用 `web_connect_workspaces` 查看磁盘/已有工作区、创建并注册工作区、在某个工作区中创建 DSH 会话并投入任务。
 - **独立浏览器控制（无需 BSK）**：插件通过 Chrome DevTools Protocol（CDP）直接启动并控制一个独立的 Chrome/Edge 配置，不需要 BrowserSkill（`bsk`）、浏览器扩展或守护进程。
 - **浏览器对话桥接**：自动读取 ChatGPT/DeepSeek 同源对话上下文；`web_connect_browser` 工具支持 status / pull / send，可把本地完成消息写回当前对话。
+- **富媒体与附件**：入站把 ChatGPT 消息按 DOM 转为 Markdown，并下载图片/文件附件到本地路径交给调度台；出站支持 `files`：图片原生上传到 ChatGPT 对话，HTML/PDF/TXT 等其他产物自动生成带密钥的预览与下载页并把直链附在消息中。
 - **自动跟随最新对话**：收到 ChatGPT 固定触发 URL 后，插件重新加载 ChatGPT 首页，按账号侧栏 Recents 第一项找到最新对话，切换过去并读取上下文，因此手机同账号新建对话也能被本地接管。
 - **图片 / Markdown / 文件回传**：`web_connect_reply` 把本地文件复制成带密钥的 GET 资源，回复 Markdown 自动带图片或下载链接。
 
@@ -97,3 +98,11 @@
 - 调度台创建并验证 `D:\Code\Atomcode\web-connect-e2e\standalone-follow.html`；随后插件通过 CDP 将“本地已完成：……”作为用户消息写入同一 ChatGPT 对话。
 - ChatGPT 对该消息回复“本地创建成功”，并总结了文件路径、样式、时钟和验证结果。整个过程不需要 BSK、浏览器扩展或 `bsk.exe`。
 - ChatGPT 的 ProseMirror 页面偶尔会让 CDP `Input.insertText` 在文本已经插入后仍延迟返回超时；`browser.js` 会检查输入框实际内容并在确认已插入后继续点击发送，避免误报失败或重复输入。
+
+## 富媒体实测（2026-12-18，0.3.0）
+
+- 入站 Markdown：在 ChatGPT 旧 DOM（`data-message-author-role`）已不存在的新页面结构下，从 `data-content-search-turn-key` / `data-user-message-bubble` / `data-markdown-text-style="assistant-message"` 提取；实测助手回答的标题、粗体、列表、表格、行内代码和链接均保留为 Markdown。
+- 入站附件：在 ChatGPT 对话中上传 `wc-upload-test.png` 和 `wc-upload-test.txt`；插件自动保存到 `%USERPROFILE%\.dsh\web-connect\inbox\<时间戳>\`，把本地绝对路径写入调度台 prompt；调度台成功读取两张附件并回答。
+- 出站附件：调度台创建 `rich-feedback-test/index.html`、`screenshot.png`、`README.txt`；调用 `web_connect_browser(action="send", text=..., files=[...])` 后，`screenshot.png` 作为 ChatGPT 原生图片附件显示在用户消息中；其他文件生成预览页 `.../asset/p14`，消息中附带预览页链接与文件直链。
+- 实测 ChatGPT 回复确认“已收到截图”，并读取了产物预览页；`GET` 产物页返回 200 且包含 `screenshot.png`、`README.txt`。
+- 发送可靠性：ChatGPT 的 ProseMirror 输入框可能延迟完成 `Input.insertText` 或在上传附件期间暂时禁用发送按钮；`fillComposer` 现在轮询确认文本进入输入框、等待发送按钮可用、发送后验证输入框已清空，成功后才报告 submitted。
