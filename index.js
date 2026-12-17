@@ -5,6 +5,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
+import { ChromeBrowser } from './browser.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -147,7 +148,7 @@ const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地�
 export function apply(ctx, rawConfig = {}) {
   const config = {
     bridgePort: 8787,
-    browserScope: 'dsh-web-connect',
+    chromePort: 9223,
     ...rawConfig,
   }
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -178,7 +179,12 @@ export function apply(ctx, rawConfig = {}) {
     },
     sessionId: state.sessionId || null,
     workspaceId: state.workspaceId || null,
-    browser: state.browser && typeof state.browser === 'object' ? state.browser : { instanceId: null, sessionId: null, selected: null },
+    browser: {
+      backend: 'chrome-cdp',
+      selected: state.browser?.backend === 'chrome-cdp' && state.browser?.selected && typeof state.browser.selected === 'object'
+        ? state.browser.selected
+        : null,
+    },
     lastContext: state.lastContext || null,
     lastError: state.lastError || null,
   }
@@ -291,15 +297,13 @@ export function apply(ctx, rawConfig = {}) {
     implementTriggerRunning = true
     try {
       await sleep(1500)
-      if (state.browser?.selected?.provider === 'chatgpt') {
-        try { await ensureBrowserSessionReady() } catch { /* retry/pull below reports the real failure */ }
+      if (!state.browser?.selected?.provider || state.browser.selected.provider === 'chatgpt') {
         try { await refreshAndFollowLatestChatGpt() } catch { /* retry/pull below reports the real failure */ }
       }
       let lastErr = null
       for (let attempt = 0; attempt < 10; attempt += 1) {
         try {
-          if (attempt === 4 && state.browser?.selected?.provider === 'chatgpt') {
-            try { await ensureBrowserSessionReady() } catch { /* keep retrying */ }
+          if (attempt === 4 && (!state.browser?.selected?.provider || state.browser.selected.provider === 'chatgpt')) {
             try { await refreshAndFollowLatestChatGpt() } catch { /* keep retrying */ }
           }
           const context = await pullBrowserContext()
@@ -481,25 +485,6 @@ export function apply(ctx, rawConfig = {}) {
       try { bridgeServer.close() } catch { /* ignore */ }
     }
   }, 'web-connect: bridge server')
-
-  const browserKeepAliveTimer = setInterval(async () => {
-    const browser = state.browser || {}
-    if (!browser.instanceId) return
-    try {
-      const sessions = await runBsk(['session', 'list', '--json'], 15000)
-      const alive = Array.isArray(sessions) && sessions.some((s) => s.session_id === browser.sessionId && s.browser_instance_id === browser.instanceId)
-      if (!alive) {
-        if (browser.selected?.provider === 'chatgpt') {
-          const ok = await ensureBrowserSessionReady()
-          if (ok) await refreshAndFollowLatestChatGpt()
-        }
-        return
-      }
-      await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '20'], 25000)
-    } catch { /* BSK unavailable; implementation trigger will try to repair */ }
-  }, 180000)
-  browserKeepAliveTimer.unref?.()
-  ctx.effect(() => () => clearInterval(browserKeepAliveTimer), 'web-connect: BSK session keepalive')
 
   // -------------------------------------------------------------------------
   // Dispatcher session, prompt delivery and assistant auto-forward
@@ -738,147 +723,120 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // BSK browser bridge (ChatGPT / DeepSeek)
+  // Standalone Chrome bridge (Chrome DevTools Protocol, no BSK dependency)
   // -------------------------------------------------------------------------
 
-  function bskBin() {
-    const candidates = [
-      typeof config.bskPath === 'string' && config.bskPath.trim() !== '' ? config.bskPath.trim() : null,
-      process.env.BSK_PATH || null,
-      path.join(os.homedir(), '.local', 'bin', 'bsk.exe'),
-      'bsk',
-    ].filter(Boolean)
-    for (const candidate of candidates) {
-      if (candidate === 'bsk') return candidate
-      if (fs.existsSync(candidate)) return candidate
-    }
-    return 'bsk'
-  }
+  const chrome = new ChromeBrowser({
+    profileDir: config.chromeProfileDir || path.join(stateDir, 'chrome-profile'),
+    port: config.chromePort || 9223,
+    executable: config.chromePath || null,
+    initialUrl: 'https://chatgpt.com/',
+  })
 
-  function parseBskOutput(stdout) {
-    const text = String(stdout || '').trim()
-    if (text === '') return null
-    try { return JSON.parse(text) } catch { return { text } }
-  }
-
-  async function runBsk(args, timeoutMs = 45000) {
-    const bin = bskBin()
+  function isChatProviderUrl(url, provider) {
     try {
-      const { stdout } = await execFileAsync(bin, args, {
-        env: { ...process.env, BSK_AUTO_START: '0' },
-        windowsHide: true,
-        timeout: timeoutMs,
-        maxBuffer: 32 * 1024 * 1024,
-        encoding: 'utf8',
-      })
-      return parseBskOutput(stdout)
-    } catch (error) {
-      let parsed = null
-      try { parsed = JSON.parse(String(error?.stdout || '')) } catch { /* fall through */ }
-      const message = parsed?.message || parsed?.code || String(error?.stderr || error?.message || error)
-      const wrapped = new Error(message)
-      wrapped.bsk = parsed
-      wrapped.code = parsed?.code || error?.code
-      throw wrapped
-    }
-  }
-
-  async function ensureBskDaemon() {
-    try {
-      await runBsk(['status', '--json'], 15000)
-      return
-    } catch { /* try to start detached daemon below */ }
-    const bin = bskBin()
-    try {
-      const child = spawn(bin, ['daemon', 'start', '--foreground'], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: { ...process.env, BSK_AUTO_START: '0' },
-      })
-      child.unref()
-    } catch { /* runBsk below will report the actual failure */ }
-    await sleep(1800)
-    await runBsk(['status', '--json'], 15000)
+      const host = new URL(url).hostname.toLowerCase()
+      if (provider === 'chatgpt') return host === 'chatgpt.com' || host.endsWith('.chatgpt.com')
+      if (provider === 'deepseek') return host === 'chat.deepseek.com' || host.endsWith('.deepseek.com')
+      return false
+    } catch { return false }
   }
 
   function publicBrowser() {
     const b = state.browser || {}
-    return b.instanceId ? {
-      instanceId: b.instanceId,
-      label: b.label || null,
-      browserName: b.browserName || null,
-      sessionId: b.sessionId || null,
+    return {
+      backend: 'chrome-cdp',
+      label: 'Web Connect Chrome',
+      browserName: 'Chrome',
+      port: chrome.port,
+      profileDir: chrome.profileDir,
       selected: b.selected || null,
-    } : { instanceId: null, label: null, browserName: null, sessionId: null, selected: null }
+    }
   }
 
-  async function listBrowsers() {
-    await ensureBskDaemon()
-    const result = await runBsk(['browsers', '--json'], 20000)
-    return (Array.isArray(result) ? result : result?.browsers || []).map((b) => ({
-      instanceId: b.instance_id,
-      browserName: b.browser_name,
-      browserVersion: b.browser_version,
-      label: b.label,
-      sessionCount: b.session_count,
-      connected: true,
-    }))
+  function managedBrowserList() {
+    return [{
+      instanceId: 'chrome-cdp',
+      label: 'Web Connect Chrome',
+      browserName: 'Chrome',
+      port: chrome.port,
+      profileDir: chrome.profileDir,
+      profileKey: 'standalone',
+    }]
+  }
+
+  async function getBrowserRuntime() {
+    const version = await chrome.version(1000)
+    if (!version) return { running: false, port: chrome.port, profileDir: chrome.profileDir, pages: [], selectedAlive: false }
+    const pages = await chrome.listPages()
+    const selectedId = state.browser?.selected?.tabId || null
+    return {
+      running: true,
+      port: chrome.port,
+      profileDir: chrome.profileDir,
+      browserVersion: version.Browser || '',
+      pages: pages.map((page) => ({ tabId: page.id, title: page.title || '', url: page.url || '', provider: detectProvider(page.url || ''), active: page.id === selectedId })),
+      selectedAlive: Boolean(selectedId && pages.some((page) => page.id === selectedId)),
+    }
   }
 
   async function listTabsForBrowser() {
-    const browser = state.browser || {}
-    if (!browser.sessionId) return []
-    const result = await runBsk(['tab', 'list', '--scope', 'user', '--session', browser.sessionId, '--json'], 20000)
-    const tabs = Array.isArray(result?.tabs) ? result.tabs : []
-    return tabs.map((tab) => ({
-      tabId: String(tab.tab_id),
-      title: tab.title || '',
-      url: tab.url || '',
-      active: Boolean(tab.active),
-      provider: detectProvider(tab.url || ''),
+    const pages = await chrome.listPages()
+    const selectedId = state.browser?.selected?.tabId || null
+    return pages.filter((page) => /^https?:/i.test(page.url || '')).map((page) => ({
+      tabId: page.id,
+      title: page.title || '',
+      url: page.url || '',
+      active: page.id === selectedId,
+      provider: detectProvider(page.url || ''),
     }))
   }
 
-  async function connectBrowser(instanceId) {
-    if (typeof instanceId !== 'string' || instanceId === '') throw new Error('缺少浏览器 instanceId')
-    const browsers = await listBrowsers()
-    const target = browsers.find((b) => b.instanceId === instanceId || b.label === instanceId)
-    if (!target) throw new Error(`找不到浏览器：${instanceId}`)
-    const prev = state.browser || {}
-    if (prev.sessionId && prev.instanceId !== target.instanceId) {
-      try { await runBsk(['session', 'stop', prev.sessionId, '--json'], 15000) } catch { /* ignore */ }
+  async function ensureSelectedPage(provider = state.browser?.selected?.provider || 'chatgpt') {
+    await chrome.ensureRunning()
+    let pages = await chrome.listPages()
+    let selected = state.browser?.selected || null
+    let page = selected?.tabId ? pages.find((item) => item.id === selected.tabId) : null
+    if (!page) {
+      const wanted = provider === 'deepseek' ? 'deepseek' : 'chatgpt'
+      page = pages.find((item) => detectProvider(item.url || '') === wanted) || null
+      if (!page && wanted === 'chatgpt') page = pages.find((item) => isChatProviderUrl(item.url || '', 'chatgpt')) || null
+      if (!page && wanted === 'deepseek') page = pages.find((item) => isChatProviderUrl(item.url || '', 'deepseek')) || null
+      if (!page) {
+        if (wanted !== 'chatgpt') throw new Error('Chrome 中没有可用的 DeepSeek 聊天页面')
+        page = await chrome.newPage('https://chatgpt.com/')
+        await sleep(2000)
+        page = (await chrome.listPages()).find((item) => item.id === page.id) || page
+      }
+      state.browser.selected = { tabId: page.id, url: page.url || '', title: page.title || '', provider: wanted, selectedAt: nowIso() }
+      saveState()
     }
-    let sid = prev.instanceId === target.instanceId ? prev.sessionId : null
-    if (sid) {
-      try {
-        const sessions = await runBsk(['session', 'list', '--json'], 15000)
-        if (!Array.isArray(sessions) || !sessions.some((s) => s.session_id === sid && s.browser_instance_id === target.instanceId)) sid = null
-      } catch { sid = null }
+    return page
+  }
+
+  async function launchManagedBrowser(initialUrl = null) {
+    await chrome.ensureRunning()
+    let pages = await chrome.listPages()
+    const desiredProvider = detectProvider(initialUrl || '') || 'chatgpt'
+    let page = pages.find((item) => detectProvider(item.url || '') === desiredProvider) || pages.find((item) => detectProvider(item.url || '')) || null
+    if (!page) {
+      page = await chrome.newPage(initialUrl || 'https://chatgpt.com/')
+      await sleep(2500)
+      page = (await chrome.listPages()).find((item) => item.id === page.id) || page
     }
-    if (!sid) {
-      const started = await runBsk([
-        'session', 'start',
-        '--browser', target.instanceId,
-        '--scope', config.browserScope || 'dsh-web-connect',
-        '--agent-name', 'Web Connect',
-        '--project', 'DSH Web Connect',
-        '--json',
-      ], 25000)
-      sid = started?.session_id
-      if (!sid) throw new Error('BSK 会话启动失败，没有返回 session_id')
+    if (!page) throw new Error('Chrome 没有可用标签页')
+    await chrome.evaluate(page.id, 'location.href', 8000).catch(() => {})
+    const provider = detectProvider(page.url || '') || desiredProvider
+    if (!state.browser?.selected?.tabId || !pages.some((item) => item.id === state.browser.selected.tabId)) {
+      state.browser.selected = { tabId: page.id, url: page.url || '', title: page.title || '', provider, selectedAt: nowIso() }
+      saveState()
     }
-    state.browser = {
-      ...(prev.instanceId === target.instanceId ? prev : {}),
-      instanceId: target.instanceId,
-      label: target.label,
-      browserName: target.browserName,
-      sessionId: sid,
-      selected: prev.instanceId === target.instanceId ? (prev.selected || null) : null,
-    }
-    saveState()
-    const tabs = await listTabsForBrowser()
-    return { browser: publicBrowser(), tabs }
+    return { browser: publicBrowser(), tabs: await listTabsForBrowser(), runtime: await getBrowserRuntime() }
+  }
+
+  // Kept as a compatibility alias for the settings API.
+  async function connectBrowser(_instanceId) {
+    return await launchManagedBrowser()
   }
 
   const DEEPSEEK_EXTRACT = `(() => {
@@ -917,7 +875,7 @@ export function apply(ctx, rawConfig = {}) {
   })()`
 
   const CHATGPT_PAGE_STATE_EXPR = `(() => {
-    const heading = [...document.querySelectorAll('span')].find((e) => e.children.length === 0 && (e.textContent || '').trim() === 'Recents' && e.getBoundingClientRect().width > 0);
+    const heading = [...document.querySelectorAll('span, button, div')].find((e) => e.children.length === 0 && /^(Recents|Recent|最近|近期)$/i.test((e.textContent || '').trim()) && e.getBoundingClientRect().width > 0);
     const links = [...document.querySelectorAll('a[href^="/c/"]')];
     const recents = heading ? links.filter((a) => heading.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING) : links;
     return {
@@ -930,19 +888,20 @@ export function apply(ctx, rawConfig = {}) {
 
   async function pullBrowserContext() {
     const browser = state.browser || {}
-    if (!browser.sessionId || !browser.selected) throw new Error('还没有选择网页对话')
-    const provider = browser.selected.provider
+    const provider = browser.selected?.provider || 'chatgpt'
     if (provider !== 'deepseek' && provider !== 'chatgpt') throw new Error(`暂不支持的网页渠道：${provider}`)
+    const page = await ensureSelectedPage(provider)
     const expression = provider === 'deepseek' ? DEEPSEEK_EXTRACT : CHATGPT_EXTRACT
-    // A BSK-controlled tab can require a fresh control context after page
-    // transitions (for example, sending the first message turns / into /c/...).
-    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000) } catch { /* evaluate below reports the real failure */ }
-    const result = await runBsk(['evaluate', '--session', browser.sessionId, '--json', '--unverified', '--timeout', '25s', expression], 35000)
-    const value = result?.value ?? result
+    const value = await chrome.evaluate(page.id, expression, 35000)
+    const after = (await chrome.getPage(page.id)) || page
+    if (state.browser?.selected) {
+      state.browser.selected = { ...state.browser.selected, url: value?.url || after.url || '', title: value?.title || after.title || state.browser.selected.title || '' }
+      saveState()
+    }
     return {
       provider,
-      title: value?.title || browser.selected.title || '',
-      url: value?.url || browser.selected.url || '',
+      title: value?.title || after.title || state.browser?.selected?.title || '',
+      url: value?.url || after.url || '',
       messages: Array.isArray(value?.messages) ? value.messages : [],
       text: String(value?.text || '').trim(),
       at: nowIso(),
@@ -950,47 +909,22 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function readChatGptPageState() {
-    const browser = state.browser || {}
-    if (!browser.sessionId) throw new Error('还没有连接浏览器')
-    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '60'], 25000) } catch { /* evaluate reports the real failure */ }
-    const result = await runBsk(['evaluate', '--session', browser.sessionId, '--json', '--unverified', '--timeout', '20s', CHATGPT_PAGE_STATE_EXPR], 30000)
-    return result?.value ?? result
-  }
-
-  async function openBskTab(url) {
-    const browser = state.browser || {}
-    if (!browser.sessionId) throw new Error('还没有连接浏览器')
-    let synced = null
-    try { synced = await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '60'], 25000) } catch { /* try open without observation */ }
-    const args = ['open', url, '--session', browser.sessionId, '--json', '--timeout-ms', '30000', '--max-tokens', '60']
-    if (synced?.observation_id) args.push('--observation', synced.observation_id)
-    return await runBsk(args, 45000)
-  }
-
-  async function ensureBrowserSessionReady() {
-    const browser = state.browser || {}
-    if (!browser.instanceId) return false
-    if (browser.sessionId) {
-      try {
-        const sessions = await runBsk(['session', 'list', '--json'], 15000)
-        if (Array.isArray(sessions) && sessions.some((s) => s.session_id === browser.sessionId && s.browser_instance_id === browser.instanceId)) return true
-      } catch { /* try reconnect below */ }
-    }
-    try { await connectBrowser(browser.instanceId); return true } catch { return false }
+    const page = await ensureSelectedPage('chatgpt')
+    return await chrome.evaluate(page.id, CHATGPT_PAGE_STATE_EXPR, 30000)
   }
 
   async function refreshAndFollowLatestChatGpt() {
     const browser = state.browser || {}
-    if (!browser.sessionId || browser.selected?.provider !== 'chatgpt') return null
-    const before = await readChatGptPageState().catch(() => null)
-    const currentUrl = before?.url && before.url.startsWith('https://chatgpt.com/') ? before.url : 'https://chatgpt.com/'
-    // Reload the local agent tab so the account-level Recents sidebar picks up
-    // a conversation that was just created on the phone.
-    try { await openBskTab(currentUrl) } catch { /* navigation may time out while still loading */ }
-    await sleep(2500)
+    if (browser.selected?.provider && browser.selected.provider !== 'chatgpt') return null
+    await chrome.ensureRunning()
+    const page = await ensureSelectedPage('chatgpt')
+    // Go through the ChatGPT home page so the account-level Recents sidebar
+    // is refreshed and picks up a conversation created on the phone.
+    try { await chrome.navigate(page.id, 'https://chatgpt.com/', 60000) } catch { /* read below reports the real failure */ }
+    await sleep(2000)
     let after = null
     let latest = null
-    for (let i = 0; i < 6; i += 1) {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
       after = await readChatGptPageState().catch(() => null)
       if (after && Array.isArray(after.recents) && after.recents.length > 0) { latest = after.recents[0]; break }
       await sleep(1500)
@@ -999,8 +933,8 @@ export function apply(ctx, rawConfig = {}) {
     let currentPath = ''
     try { currentPath = new URL(after.url).pathname } catch { /* ignore */ }
     if (latest.href && currentPath !== latest.href) {
-      try { await openBskTab('https://chatgpt.com' + latest.href) } catch { /* pullBrowserContext retries below */ }
-      await sleep(3000)
+      try { await chrome.navigate(page.id, 'https://chatgpt.com' + latest.href, 60000) } catch { /* pull retries below */ }
+      await sleep(1500)
     }
     return latest
   }
@@ -1013,8 +947,7 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function selectTab(tabId, requestedProvider) {
-    const browser = state.browser || {}
-    if (!browser.sessionId) throw new Error('请先连接浏览器')
+    await chrome.ensureRunning()
     const tabs = await listTabsForBrowser()
     const tab = tabs.find((t) => t.tabId === String(tabId))
     if (!tab) throw new Error('找不到该标签页，请刷新标签页列表')
@@ -1022,72 +955,24 @@ export function apply(ctx, rawConfig = {}) {
     if (requestedProvider && requestedProvider !== tab.provider) throw new Error(`渠道不匹配：要求 ${requestedProvider}，标签页实际是 ${tab.provider}`)
     state.browser.selected = { tabId: tab.tabId, url: tab.url, title: tab.title, provider: tab.provider, selectedAt: nowIso() }
     saveState()
-    let openError = null
-    try {
-      const opened = await runBsk(['open', tab.url, '--session', browser.sessionId, '--json', '--timeout-ms', '30000', '--max-tokens', '120'], 45000)
-      if (opened?.observation?.tab_id) {
-        state.browser.agentTabId = String(opened.observation.tab_id)
-        saveState()
-      }
-    } catch (error) {
-      openError = String(error?.message ?? error)
-    }
-    return { selected: state.browser.selected, openError }
+    return { selected: state.browser.selected, openError: null }
   }
 
   async function sendToWebChat(text) {
     if (typeof text !== 'string' || text.trim() === '') throw new Error('发送内容为空')
     const browser = state.browser || {}
-    if (!browser.sessionId || !browser.selected) throw new Error('还没有选择网页对话')
-    const provider = browser.selected.provider
-    // Current ChatGPT builds use a ProseMirror contenteditable div without an
-    // id; older builds used #prompt-textarea. Put the working selector first.
-    const selectors = provider === 'deepseek' ? ['textarea'] : provider === 'chatgpt' ? ['div[contenteditable="true"]', '#prompt-textarea', '[contenteditable="true"]'] : []
-    if (selectors.length === 0) throw new Error(`暂不支持的网页渠道：${provider}`)
-    // BSK needs a fresh synchronize after the page (or its frame) changes;
-    // otherwise fill fails with "A page frame changed" and press rejects a
-    // stale control context. Sync -> fill -> sync -> press is the stable path.
-    try { await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000) } catch { /* fill reports the real failure */ }
-    let lastError = null
-    let usedSelector = null
-    for (const selector of selectors) {
-      try {
-        await runBsk(['fill', '--session', browser.sessionId, '--selector', selector, '--value', text, '--json'], 30000)
-        usedSelector = selector
-        break
-      } catch (error) {
-        lastError = error
-      }
+    const provider = browser.selected?.provider
+    if (!provider) throw new Error('还没有选择网页对话')
+    if (provider !== 'chatgpt' && provider !== 'deepseek') throw new Error(`暂不支持的网页渠道：${provider}`)
+    const page = await ensureSelectedPage(provider)
+    await chrome.fillComposer(page.id, text)
+    await sleep(1200)
+    const after = (await chrome.getPage(page.id)) || page
+    if (state.browser?.selected) {
+      state.browser.selected = { ...state.browser.selected, url: after.url || state.browser.selected.url || '', title: after.title || state.browser.selected.title || '', selectedAt: nowIso() }
+      saveState()
     }
-    if (!usedSelector) throw new Error(`找不到网页输入框，可能页面结构已变化：${lastError?.message ?? lastError}`)
-    await sleep(450)
-    // ChatGPT/DeepSeek are live pages. A sync captured during a small DOM
-    // transition can go stale before press validates it ("strict observation
-    // changed before this action"). Re-sync and retry only when BSK says the
-    // action was not admitted because the observation changed; effectful send
-    // errors are never blindly replayed.
-    let observationId = null
-    let submitError = null
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        const synced = await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '80'], 25000)
-        observationId = synced?.observation_id || synced?.observation?.observation_id || null
-        if (!observationId) throw new Error('BSK 未返回 observation_id')
-        await sleep(500)
-        const pressArgs = ['press', 'Enter', '--session', browser.sessionId, '--observation', observationId, '--json']
-        await runBsk(pressArgs, 20000)
-        submitError = null
-        break
-      } catch (error) {
-        submitError = error
-        const message = String(error?.message ?? error)
-        const retryable = /observation changed before this action|page frame changed|observation_required|control context/i.test(message)
-        if (!retryable) break
-        await sleep(700)
-      }
-    }
-    if (submitError) throw submitError
-    return { ok: true, provider, selector: usedSelector, submitted: true, observationId: observationId || undefined, at: nowIso() }
+    return { ok: true, provider, method: 'cdp', submitted: true, at: nowIso() }
   }
 
   // -------------------------------------------------------------------------
@@ -1168,7 +1053,7 @@ export function apply(ctx, rawConfig = {}) {
     execute: async (args, exec) => {
       if (!state.sessionId || exec?.agent?.session?.id !== state.sessionId) throw new Error('web_connect_browser 只能在 Web Connect 调度台会话中使用')
       const action = args?.action
-      if (action === 'status') return { ok: true, browser: publicBrowser() }
+      if (action === 'status') return { ok: true, browser: publicBrowser(), runtime: await getBrowserRuntime() }
       if (action === 'pull') {
         const context = await pullBrowserContext()
         state.lastContext = { provider: context.provider, title: context.title, url: context.url, chars: context.text.length, at: context.at }
@@ -1195,6 +1080,8 @@ export function apply(ctx, rawConfig = {}) {
       outboxTotal: state.outbox.length,
       outboxPending: pendingOutbox().length,
     }
+    let browserRuntime = null
+    try { browserRuntime = await getBrowserRuntime() } catch { browserRuntime = { running: false, port: chrome.port, profileDir: chrome.profileDir, pages: [], selectedAlive: false } }
     return {
       publicBase: base,
       prompt: buildPrompt(base, state.secret),
@@ -1207,7 +1094,7 @@ export function apply(ctx, rawConfig = {}) {
       bridge: { port: config.bridgePort, running: !bridgeError, error: bridgeError },
       counts,
       disk: diskInfo(state.preferences.projectsRoot),
-      browser: publicBrowser(),
+      browser: { ...publicBrowser(), runtime: browserRuntime },
       lastContext: state.lastContext,
     }
   }
@@ -1252,9 +1139,10 @@ export function apply(ctx, rawConfig = {}) {
     saveState()
     return statusPayload()
   })
-  registerAdmin('browsers', 'GET', async () => ({ browsers: await listBrowsers(), browser: publicBrowser() }))
+  registerAdmin('browsers', 'GET', async () => ({ browsers: managedBrowserList(), browser: { ...publicBrowser(), runtime: await getBrowserRuntime() } }))
   registerAdmin('browser/connect', 'POST', async (body) => connectBrowser(body?.instanceId))
-  registerAdmin('browser/tabs', 'GET', async () => ({ tabs: await listTabsForBrowser(), browser: publicBrowser() }))
+  registerAdmin('browser/launch', 'POST', async (body) => launchManagedBrowser(body?.url || null))
+  registerAdmin('browser/tabs', 'GET', async () => ({ tabs: await listTabsForBrowser(), browser: { ...publicBrowser(), runtime: await getBrowserRuntime() } }))
   registerAdmin('browser/select', 'POST', async (body) => {
     const selected = await selectTab(body?.tabId, body?.provider)
     let context = null
@@ -1271,7 +1159,7 @@ export function apply(ctx, rawConfig = {}) {
       ...selected,
       context: context ? { provider: context.provider, title: context.title, url: context.url, chars: context.text.length, preview: context.text.slice(0, 1200) } : null,
       contextError,
-      browser: publicBrowser(),
+      browser: { ...publicBrowser(), runtime: await getBrowserRuntime().catch(() => null) },
     }
   })
   registerAdmin('browser/pull', 'POST', async () => {

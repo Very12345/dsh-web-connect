@@ -7,5 +7,4 @@
         projectsRoot: 'D:\Code\Atomcode'
         dispatcherDir: 'D:\Code\Atomcode\Web Connect 调度台'
         publicBaseUrl: 'https://r.jina.ai/https://eric-laptop.tailed3df1.ts.net'
-        bskPath: 'C:\Users\ernes\.local\bin\bsk.exe'
-        browserScope: 'dsh-web-connect'
+        chromePort: 9223

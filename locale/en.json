@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Web Connect",
-    "description": "A floating assistant that connects fetch-only web ChatGPT/DeepSeek chats to a fixed local DSH dispatcher, workspaces, files, and selected browser tabs.",
+    "description": "A settings-page section that connects fetch-only web ChatGPT/DeepSeek chats to a fixed local DSH dispatcher, workspaces, files, and a dedicated Chrome browser.",
     "detail": "docs/DETAIL.md"
   }
 }
