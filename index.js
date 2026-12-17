@@ -292,12 +292,14 @@ export function apply(ctx, rawConfig = {}) {
     try {
       await sleep(1500)
       if (state.browser?.selected?.provider === 'chatgpt') {
+        try { await ensureBrowserSessionReady() } catch { /* retry/pull below reports the real failure */ }
         try { await refreshAndFollowLatestChatGpt() } catch { /* retry/pull below reports the real failure */ }
       }
       let lastErr = null
       for (let attempt = 0; attempt < 10; attempt += 1) {
         try {
           if (attempt === 4 && state.browser?.selected?.provider === 'chatgpt') {
+            try { await ensureBrowserSessionReady() } catch { /* keep retrying */ }
             try { await refreshAndFollowLatestChatGpt() } catch { /* keep retrying */ }
           }
           const context = await pullBrowserContext()
@@ -479,6 +481,25 @@ export function apply(ctx, rawConfig = {}) {
       try { bridgeServer.close() } catch { /* ignore */ }
     }
   }, 'web-connect: bridge server')
+
+  const browserKeepAliveTimer = setInterval(async () => {
+    const browser = state.browser || {}
+    if (!browser.instanceId) return
+    try {
+      const sessions = await runBsk(['session', 'list', '--json'], 15000)
+      const alive = Array.isArray(sessions) && sessions.some((s) => s.session_id === browser.sessionId && s.browser_instance_id === browser.instanceId)
+      if (!alive) {
+        if (browser.selected?.provider === 'chatgpt') {
+          const ok = await ensureBrowserSessionReady()
+          if (ok) await refreshAndFollowLatestChatGpt()
+        }
+        return
+      }
+      await runBsk(['sync', '--session', browser.sessionId, '--json', '--max-tokens', '20'], 25000)
+    } catch { /* BSK unavailable; implementation trigger will try to repair */ }
+  }, 180000)
+  browserKeepAliveTimer.unref?.()
+  ctx.effect(() => () => clearInterval(browserKeepAliveTimer), 'web-connect: BSK session keepalive')
 
   // -------------------------------------------------------------------------
   // Dispatcher session, prompt delivery and assistant auto-forward
@@ -944,6 +965,18 @@ export function apply(ctx, rawConfig = {}) {
     const args = ['open', url, '--session', browser.sessionId, '--json', '--timeout-ms', '30000', '--max-tokens', '60']
     if (synced?.observation_id) args.push('--observation', synced.observation_id)
     return await runBsk(args, 45000)
+  }
+
+  async function ensureBrowserSessionReady() {
+    const browser = state.browser || {}
+    if (!browser.instanceId) return false
+    if (browser.sessionId) {
+      try {
+        const sessions = await runBsk(['session', 'list', '--json'], 15000)
+        if (Array.isArray(sessions) && sessions.some((s) => s.session_id === browser.sessionId && s.browser_instance_id === browser.instanceId)) return true
+      } catch { /* try reconnect below */ }
+    }
+    try { await connectBrowser(browser.instanceId); return true } catch { return false }
   }
 
   async function refreshAndFollowLatestChatGpt() {

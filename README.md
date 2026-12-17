@@ -94,3 +94,12 @@
 - 自动跟随最新对话：收到 `implement-request` 后，插件会先重新加载本机 Chrome 的 ChatGPT 窗口，刷新账号侧栏的 Recents，取 `Recents` 标题后的第一条会话链接（最新会话），导航本机 Chrome 到该会话，再读取上下文。因此手机（同账号）新建一条对话并说“给我实现一个”时，本机 Chrome 即使原来停在旧对话或首页也会自动切到新对话。
 - 2026-12-17 实测：手机窗口新建会话 `6b23fce6...` / `6b240142...`；本机 Chrome 从旧对话或 `/` 自动切到新会话，读取到新会话消息，创建 `phone-newchat.html`、`phone-follow-final.html`，并把“本地已完成…”写回新会话；手机窗口刷新后看到了完成消息和 ChatGPT 总结。
 - 限制：本地 Chrome 必须登录同一个 ChatGPT 账号，且“最新会话”按 Recents 第一项判断；如果同一账号同时有其他更晚更新的会话在跑，可能跟错。自动跟随会增加约 20–40 秒的加载/切换延迟。
+
+## BSK 会话过期导致“ChatGPT 说已调用但本地无反应”的修复
+
+- 原因：BSK 默认 `BSK_SESSION_IDLE=5m`。若 ChatGPT Agent Window 超过 5 分钟没有浏览器操作，BSK daemon 会回收该 session/窗口；此时即使 `implement-request` 到达，旧 `state.browser.sessionId` 已失效，自动跟随读取不到 Chrome 对话，本地就不会产生任务响应。
+- 修复：
+  1. `processImplementTrigger` 处理触发前先 `ensureBrowserSessionReady()`：检查 `bsk session list`，若当前 session 不存在则通过 `connectBrowser(instanceId)` 自动新建 ChatGPT Agent Window，保存新 sessionId，再刷新并跟随最新对话。
+  2. 插件每 3 分钟做一次 keepalive：检查 session 是否存活并 `bsk sync` 刷新活跃时间；若已过期且为 ChatGPT，自动重建 session 并打开最新会话。
+- 2026-12-17 实测：原本 `bsk session list` 为空、state 仍指向已回收 session 时，访问 `/send/implement-request` 后 3 秒内自动新建 session `ibqy`，随后刷新 Recents 并切换到用户手机端创建的「柏林噪声解释」对话，转发上下文到调度台。
+- 注：必须保持 Chrome 浏览器/登录态可用；若连 Chrome 浏览器本身都关闭，插件只能重建 BSK session，无法自动打开已经退出的浏览器。
