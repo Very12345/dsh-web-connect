@@ -63,3 +63,15 @@
 - Chrome ChatGPT：在 BSK 的 Chrome Agent Window 打开 `https://chatgpt.com/` 新建聊天，由调度台调用 `web_connect_browser(action=send)` 写入输入栏并回车；ChatGPT 回复后，`web_connect_browser(action=pull)` 成功解析出 4 轮 user/assistant 消息。
 - Edge DeepSeek：原对话上下文经 `web_connect_browser(action=pull)` 拉取成功。
 - BSK 实时页面需要 `sync → fill → sync → press(--observation)`，页面 DOM 变动时对未触发的 press 做有界重试；实现已按此修复并复测。
+
+## ChatGPT 手机/多对话测试备注（2026-12-17）
+
+- ChatGPT 联网工具能访问本机桥接服务，但会把 URL 里的 `&`、`=` 编码，导致旧的 `?poll=1&wait=5` 查询接口失效。现在优先使用无查询参数的路径接口：
+  - 发送：`/web-connect/<secret>/gpt/send/<encodeURIComponent(message)>`
+  - JSON 轮询：`.../gpt/poll/<wait>/<nonce>`
+  - 纯文本轮询：`.../gpt/poll-text/<wait>/<nonce>`
+  - 旧的 `?from=...&message=...` 与 `?poll=1&wait=5` 仍兼容其他网页 AI。
+- ChatGPT 会对同一完整 URL 复用/缓存旧结果，所以每次轮询要换末尾 `<nonce>`；服务端会忽略 wait 后的 nonce。
+- ChatGPT 联网工具在同一轮可能并行访问多个 URL：发送消息后应结束这一轮，下一轮再 poll，避免任务未完成先拿到旧回执。
+- ChatGPT 的跨对话记忆只保存“Web Connect 操作流程”，会明确拒绝把带密钥的桥接 URL 保存到长期记忆。因此全新对话仍需提供带密钥的 URL；如果希望每个新对话自动带 URL，可把它放入 ChatGPT 的 Custom Instructions 或某个 Project 的 instructions（这是账号设置，插件未自动修改）。
+- 已用两个 Chrome ChatGPT 窗口验证：工作对话通过路径接口发送任务，在本地创建 `D:\Code\Atomcode\web-connect-chatgpt-task\remote-ok.txt`（内容：`ChatGPT 远程控制成功`）；新对话只记得流程，会向用户索要带密钥的 URL。

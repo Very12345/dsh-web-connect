@@ -86,27 +86,32 @@ function detectProvider(url) {
 
 function buildPrompt(base, secret) {
   const endpoint = `${base}/web-connect/${secret}/gpt`
-  const handshake = `${endpoint}?from=web-ai&message=${encodeURIComponent('网页AI已就绪，请开始对话。')}`
-  return `你是一个只能通过 fetch（GET）访问外部网络的网页 AI。你现在连接到本地 DeepSeek Harness 的 Web Connect 调度台。你的任务不是只聊天：请理解用户目标，把实现请求发给本地调度台，本地会管理固定工作区、项目文件、子任务和浏览器上下文，再把进展、文件、图片或 Markdown 返回给你。
+  const sendBase = `${endpoint}/send/`
+  const pollUrl = `${endpoint}/poll/5`
+  const pollTextUrl = `${endpoint}/poll-text/5`
+  const handshake = `${sendBase}${encodeURIComponent('网页AI已就绪，请开始对话。')}`
+  return `你是通过 GET/fetch 访问外部网络的网页 AI（ChatGPT / DeepSeek）。你现在连接到本地 DeepSeek Harness 的 Web Connect 调度台。你的任务不是只聊天：请理解用户目标，把实现请求发给本地调度台，本地会管理固定工作区、项目文件、子任务和浏览器上下文，再把进展、文件、图片或 Markdown 返回给你。
 
 带密钥的桥接地址（私有地址，不要泄露给无关的人）：
 ${endpoint}
 
-规则：
+规则（全部使用无查询参数的路径 URL，避免联网工具把 & 和 = 错误编码）：
 
-1. 发消息（GET；message 的值必须用 encodeURIComponent 做 URL 编码）：
-${endpoint}?from=web-ai&message=<URL编码后的消息>
+1. 发消息（GET；把你的消息用 encodeURIComponent 编码后放在 send/ 后面，不要再加 ? 或 &）：
+${sendBase}<URL编码后的消息>
 返回纯文本“测试成功”。这只代表服务器收下消息，不代表调度台已经回复。单条消息建议不超过 6000 字符；长内容分条发送。
+注意：发送后先结束这一轮，把“已发送”告诉用户；不要在发送的同一轮里并行轮询。有些联网工具会并行访问同一轮给出的 URL，任务还没完成就取到旧回执或 NO_MESSAGE。等用户说“取回复”或“继续”时，在下一轮再轮询。
 
-2. 等调度台回复（长轮询 GET）：
-${endpoint}?poll=1&wait=5
+2. 等调度台回复（长轮询 GET；每次轮询必须在末尾换一个新的 nonce，避免联网工具缓存旧结果）：
+${pollUrl}/<nonce>   例如 ${pollUrl}/${Date.now()}
 返回 JSON，例如：{"ok":true,"messages":[{"id":1,"text":"调度台回复","at":"...","attachments":[]}]}
-- messages 为空数组：5 秒内没有新回复，继续调用同一个 poll URL。
+- 服务端会忽略 wait 后面的 nonce。每次轮询请换一个不同的随机数字或时间戳，不要重复使用同一个完整 URL。
+- messages 为空数组：5 秒内没有新回复；可以换一个新 nonce 再轮询，或告诉用户稍后继续。
 - messages 非空：阅读每条 text（Markdown），按 id 去重；同一条回复在你发送下一条消息前会重复返回。
 - 读完回复后，如果要继续对话，按第 1 步发送你的下一条消息；这个新消息也会确认你已经读过之前的回复。
-- 如果 fetch 工具不能解析 JSON，改用：${endpoint}?poll=1&wait=5&format=text
+- 如果联网工具不能解析 JSON，改用纯文本：${pollTextUrl}/<nonce>
   返回 NO_MESSAGE 表示超时，继续轮询；其他文本就是调度台回复。
-- 如果 fetch 工具等待 5 秒仍容易超时，把 wait 改小（如 wait=2 或 wait=3）。
+- 如果联网工具等待 5 秒仍容易超时，把 wait 数字改小（如 /poll/2/<nonce> 或 /poll-text/2/<nonce>）。
 
 3. 图片、Markdown 文档和其他文件：
 - 调度台回复的 text 是 Markdown；其中的 ![图片](...) 或 [文档](...) 链接是同一个桥接服务提供的 GET 资源地址，你可以用 fetch 获取它们，也可以直接展示给用户。
@@ -115,7 +120,7 @@ ${endpoint}?poll=1&wait=5
 
 4. 握手：第一次开始前先发送“网页AI已就绪，请开始对话。”，可以直接用下面这个已经编码的 URL：
 ${handshake}
-发送后立刻开始 poll。
+发送后结束这一轮；等用户说“取回复”时，用带新 nonce 的 poll URL 读取本地回复。
 
 5. 如果一次回复内只能调用一次 fetch，就每次只执行上面一个请求，把返回内容展示给用户并等用户说继续；不要假装一次调用完成整个循环。请求失败就间隔几秒重试；连续几分钟没有新消息可以停下并说明。
 
@@ -327,6 +332,41 @@ export function apply(ctx, rawConfig = {}) {
       return
     }
 
+    if (tail.startsWith('/gpt/')) {
+      if (req.method !== 'GET') { resText(res, 405, 'Method Not Allowed'); return }
+      const pathPart = tail.slice('/gpt/'.length)
+      if (pathPart === 'poll' || pathPart.startsWith('poll/') || pathPart === 'poll-text' || pathPart.startsWith('poll-text/')) {
+        const isText = pathPart.startsWith('poll-text')
+        const rest = pathPart.slice(isText ? 'poll-text'.length : 'poll'.length).replace(/^\/+/, '')
+        const rawWait = rest === '' ? '' : rest.split('/')[0]
+        const waitSec = rawWait === '' ? 5 : Number(rawWait)
+        const ms = Number.isFinite(waitSec) ? waitSec * 1000 : 5000
+        const pending = ms > 0 ? await waitOutbox(ms) : pendingOutbox()
+        if (res.writableEnded || res.destroyed) return
+        if (isText) {
+          resText(res, 200, pending.length === 0 ? 'NO_MESSAGE' : pending.map((entry) => entry.text).join(String.fromCharCode(10) + '---' + String.fromCharCode(10)))
+          return
+        }
+        resJson(res, 200, { ok: true, messages: pending.map(publicOutbox), now: nowIso() })
+        return
+      }
+      if (pathPart.startsWith('send/')) {
+        let message = pathPart.slice('send/'.length)
+        for (let i = 0; i < 2; i += 1) {
+          try {
+            const next = decodeURIComponent(message)
+            if (next === message) break
+            message = next
+          } catch { break }
+        }
+        if (message.trim() !== '') addInboxMessage(message, 'web-ai', { ackOutbox: true })
+        resText(res, 200, '测试成功')
+        return
+      }
+      resText(res, 404, 'Not Found')
+      return
+    }
+
     if (tail !== '/gpt' && tail !== '/gpt/') { resText(res, 404, 'Not Found'); return }
 
     if (req.method === 'GET') {
@@ -338,7 +378,7 @@ export function apply(ctx, rawConfig = {}) {
         const pending = ms > 0 ? await waitOutbox(ms) : pendingOutbox()
         if (res.writableEnded || res.destroyed) return
         if (url.searchParams.get('format') === 'text') {
-          resText(res, 200, pending.length === 0 ? 'NO_MESSAGE' : pending.map((entry) => entry.text).join('\n---\n'))
+          resText(res, 200, pending.length === 0 ? 'NO_MESSAGE' : pending.map((entry) => entry.text).join(String.fromCharCode(10) + '---' + String.fromCharCode(10)))
           return
         }
         resJson(res, 200, { ok: true, messages: pending.map(publicOutbox), now: nowIso() })
