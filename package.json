@@ -1,8 +1,8 @@
 {
   "name": "dsh-web-connect",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Web Connect — bridge web ChatGPT/DeepSeek (fetch only) with a local DSH dispatcher, workspaces, files and browser tabs.",
+  "description": "Standalone Web Connect plugin for DeepSeek Harness: bridge web ChatGPT/DeepSeek conversations to a local dispatcher with a CDP-controlled browser, Markdown, attachments and artifact sharing. No BSK dependency.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
@@ -22,7 +22,9 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {

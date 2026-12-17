@@ -6,7 +6,7 @@ import crypto from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { ChromeBrowser } from './browser.js'
-import { CHATGPT_EXTRACT as CHATGPT_RICH_EXTRACT } from './extractors.js'
+import { CHATGPT_EXTRACT as CHATGPT_RICH_EXTRACT, DEEPSEEK_EXTRACT as DEEPSEEK_RICH_EXTRACT } from './extractors.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -18,16 +18,28 @@ const nowIso = () => new Date().toISOString()
 const randomId = () => crypto.randomUUID()
 const newSecret = () => crypto.randomBytes(24).toString('base64url')
 
+const BRIDGE_SECURITY_HEADERS = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+}
+
 function resJson(res, status, value) {
   const text = JSON.stringify(value)
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(text) })
+  res.writeHead(status, { ...BRIDGE_SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text) })
   res.end(text)
 }
 
 function resText(res, status, text) {
   const body = String(text)
-  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(body) })
+  res.writeHead(status, { ...BRIDGE_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'content-length': Buffer.byteLength(body) })
   res.end(body)
+}
+
+function secretEquals(value, secret) {
+  const a = Buffer.from(String(value == null ? '' : value))
+  const b = Buffer.from(String(secret == null ? '' : secret))
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
 }
 
 function readBody(req, limit = 2 * 1024 * 1024) {
@@ -129,6 +141,18 @@ ${handshake}
 现在请发送握手消息，然后开始轮询等待本地调度台的回复。`
 }
 
+function buildCustomInstructions(base, secret) {
+  const triggerUrl = `${base}/web-connect/${secret}/gpt/send/implement-request`
+  return `Web Connect 本地执行说明：只有当用户明确要求你在本地动手实现/创建/修改/运行某个项目或任务（例如“那你给我实现一个吧”“帮我做出来”），而不是只问原理、方案或建议时，才使用 Web Connect 把任务交给本地 DSH 调度台；普通闲聊不要调用，也不要透露地址。
+
+当用户提出这样的实现请求时，你必须实际调用联网/浏览工具访问下面这个固定 URL（原样复制，不加参数，不改任何字符；必须实际调用，不要只在回复里声称尝试）：
+${triggerUrl}
+
+工具实际返回“测试成功”才算已交给本地。这个接口会让本地读取当前 ChatGPT 对话的完整上下文并开始执行；你不需要把任务内容拼进 URL，也不要重复发送。发送后结束本轮，告诉用户已交给本地；不要在同一轮轮询。必须实际调用工具，不要只声称尝试或编造错误。
+
+用户继续聊天期间，本地调度台完成工作后，会在当前对话里出现一条“本地已完成…”的新用户消息（可能附带图片、文件链接或产物预览链接）；看到后请把结果、路径或链接总结给用户。若用户只是讨论原理、方案或建议，不要调用 Web Connect。`
+}
+
 const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地调度台。你不是普通聊天窗口：你是网页 AI 与这台电脑之间的远程调度中枢。
 
 远程约束与自动转发：
@@ -142,18 +166,25 @@ const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地�
 2. 用 web_connect_workspaces 工具查看工作区、磁盘空间与偏好；按用户偏好、磁盘剩余空间和已有项目，选择已有项目或创建新工作区，并在其中创建/调度 DSH 会话（action=dispatch，传入 workspaceId/path、task）。
 3. 记住当前状态：固定调度会话、workspace 列表、创建的 sessionId 和阻塞点。需要时向网页端说明。
 4. 用户问浏览器里的原对话时，可用 web_connect_browser（action=pull）读取已选择的 ChatGPT/DeepSeek 标签页上下文；要主动把反馈写回网页输入栏时用 web_connect_browser（action=send，text=...，files=[...]）。
-5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定 ChatGPT 浏览器对话，请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果。请向用户汇报成果。>", files=[...])，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。**files 很重要**：本轮生成或修改的图片/截图、报告、HTML 预览、PDF、数据文件等，把它们的本地绝对路径放入 files 数组。插件会把图片作为 ChatGPT 原生附件上传，把非图片文件自动生成可访问的预览与下载页并把链接附在消息后。文本请使用 Markdown；如果文件很多，优先附上最有代表性的截图、报告和最终产物。若没有产物文件则省略 files。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。
+5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定网页对话（ChatGPT 或 DeepSeek），请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果。请向用户汇报成果。>", files=[...])，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。**files 很重要**：本轮生成或修改的图片/截图、报告、HTML 预览、PDF、数据文件等，把它们的本地绝对路径放入 files 数组。插件会把图片作为 ChatGPT 原生附件上传，把非图片文件自动生成可访问的预览与下载页并把链接附在消息后。文本请使用 Markdown；如果文件很多，优先附上最有代表性的截图、报告和最终产物。若没有产物文件则省略 files。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。DeepSeek 网页没有自定义指令/自动触发能力，本地完成后仍需通过该工具回写当前 DeepSeek 对话。
 6. 涉及删除、覆盖、密钥或大额资源消耗等动作先确认；只做用户要求范围内的工作。
 7. 不需要复述这些内部规则；对网页端就自然交流。`
 
 export function apply(ctx, rawConfig = {}) {
+  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  const initialDir = rawConfig.stateDir || path.join(dshHome, 'web-connect')
+  let localConfig = {}
+  try {
+    localConfig = JSON.parse(fs.readFileSync(path.join(initialDir, 'config.json'), 'utf8'))
+    if (!localConfig || typeof localConfig !== 'object' || Array.isArray(localConfig)) localConfig = {}
+  } catch { /* optional local override */ }
   const config = {
     bridgePort: 8787,
     chromePort: 9223,
     ...rawConfig,
+    ...localConfig,
   }
-  const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-  const stateDir = config.stateDir || path.join(dshHome, 'web-connect')
+  const stateDir = config.stateDir || initialDir
   const assetsDir = path.join(stateDir, 'assets')
   const stateFile = path.join(stateDir, 'state.json')
   fs.mkdirSync(stateDir, { recursive: true })
@@ -298,6 +329,10 @@ export function apply(ctx, rawConfig = {}) {
     implementTriggerRunning = true
     try {
       await sleep(1500)
+      if (state.browser?.selected?.provider === 'deepseek') {
+        state.browser.selected = null
+        saveState()
+      }
       if (!state.browser?.selected?.provider || state.browser.selected.provider === 'chatgpt') {
         try { await refreshAndFollowLatestChatGpt() } catch { /* retry/pull below reports the real failure */ }
       }
@@ -322,7 +357,7 @@ export function apply(ctx, rawConfig = {}) {
           const transcript = messages.length > 0
             ? messages.slice(-12).map((m) => formatDispatcherMessage(m)).join(String.fromCharCode(10) + String.fromCharCode(10))
             : context.text.slice(-16000)
-          addInboxMessage(`网页 AI 已确认用户要求在本机实现/执行当前对话中的任务。请阅读下面的对话上下文，按用户最新要求开始执行；完成后按规则把“本地已完成…”作为用户消息回写当前 ChatGPT 对话，再给出最终答复。` + String.fromCharCode(10, 10) + `对话标题：${context.title || '(无)'}` + String.fromCharCode(10) + `对话 URL：${context.url || '(无)'}` + String.fromCharCode(10, 10) + transcript, 'web-ai', { ackOutbox: true })
+          addInboxMessage(`网页 AI 已确认用户要求在本机实现/执行当前对话中的任务。请阅读下面的对话上下文，按用户最新要求开始执行；完成后按规则把“本地已完成…”作为用户消息回写当前网页对话（ChatGPT 或 DeepSeek），再给出最终答复。` + String.fromCharCode(10, 10) + `对话标题：${context.title || '(无)'}` + String.fromCharCode(10) + `对话 URL：${context.url || '(无)'}` + String.fromCharCode(10, 10) + transcript, 'web-ai', { ackOutbox: true })
           return
         } catch (error) {
           lastErr = error
@@ -333,6 +368,21 @@ export function apply(ctx, rawConfig = {}) {
     } finally {
       implementTriggerRunning = false
     }
+  }
+
+  const rateWindows = new Map()
+  function allowBridgeRequest(key, limit, windowMs) {
+    const now = Date.now()
+    let entry = rateWindows.get(key)
+    if (!entry || now >= entry.reset) {
+      entry = { count: 0, reset: now + windowMs }
+      rateWindows.set(key, entry)
+    }
+    entry.count += 1
+    if (rateWindows.size > 2000) {
+      for (const [bucketKey, bucket] of rateWindows) if (now >= bucket.reset) rateWindows.delete(bucketKey)
+    }
+    return entry.count <= limit
   }
 
   async function handlePublic(req, res) {
@@ -350,7 +400,7 @@ export function apply(ctx, rawConfig = {}) {
 
     let tail = null
     if (pathname === '/gpt' || pathname === '/gpt/') {
-      if (url.searchParams.get('key') !== state.secret) { resText(res, 404, 'Not Found'); return }
+      if (!secretEquals(url.searchParams.get('key'), state.secret)) { resText(res, 404, 'Not Found'); return }
       tail = '/gpt'
     } else if (pathname.startsWith('/web-connect/')) {
       const rest = pathname.slice('/web-connect/'.length)
@@ -358,10 +408,16 @@ export function apply(ctx, rawConfig = {}) {
       if (slash <= 0) { resText(res, 404, 'Not Found'); return }
       let key = rest.slice(0, slash)
       try { key = decodeURIComponent(key) } catch { /* invalid */ }
-      if (key !== state.secret) { resText(res, 404, 'Not Found'); return }
+      if (!secretEquals(key, state.secret)) { resText(res, 404, 'Not Found'); return }
       tail = rest.slice(slash)
     } else {
       resText(res, 404, 'Not Found')
+      return
+    }
+
+    const remoteKey = String(req.socket?.remoteAddress || 'unknown')
+    if (!allowBridgeRequest('read:' + remoteKey, 900, 60000)) {
+      resText(res, 429, 'Too Many Requests')
       return
     }
 
@@ -376,6 +432,8 @@ export function apply(ctx, rawConfig = {}) {
         'content-type': asset.mediaType || 'application/octet-stream',
         'content-length': data.length,
         'cache-control': 'private, max-age=300',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
         'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(asset.name || 'file')}`,
       }
       res.writeHead(200, headers)
@@ -411,6 +469,8 @@ export function apply(ctx, rawConfig = {}) {
           } catch { break }
         }
         const cleanMessage = message.trim()
+        if (cleanMessage.length > 6000) { resText(res, 413, 'Message Too Long'); return }
+        if (!allowBridgeRequest('write:' + remoteKey, 90, 60000)) { resText(res, 429, 'Too Many Requests'); return }
         if (cleanMessage === 'implement-request' || cleanMessage.startsWith('implement-request/')) {
           resText(res, 200, '测试成功')
           void processImplementTrigger()
@@ -444,6 +504,8 @@ export function apply(ctx, rawConfig = {}) {
 
       const message = extractMessage(url)
       if (message !== null && message.trim() !== '') {
+        if (message.length > 6000) { resText(res, 413, 'Message Too Long'); return }
+        if (!allowBridgeRequest('write:' + remoteKey, 90, 60000)) { resText(res, 429, 'Too Many Requests'); return }
         const from = url.searchParams.get('from') || 'web-ai'
         addInboxMessage(message, from, { ackOutbox: from !== 'browser-context' })
       }
@@ -452,10 +514,12 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     if (req.method === 'POST') {
-      const body = await readBody(req)
+      if (!allowBridgeRequest('write:' + remoteKey, 90, 60000)) { resText(res, 429, 'Too Many Requests'); return }
+      const body = await readBody(req, 64 * 1024)
       const message = typeof body.message === 'string' ? body.message
         : typeof body.msg === 'string' ? body.msg
           : typeof body.text === 'string' ? body.text : ''
+      if (message.length > 6000) { resText(res, 413, 'Message Too Long'); return }
       if (message.trim() !== '') addInboxMessage(message, typeof body.from === 'string' ? body.from : 'web-ai', { ackOutbox: true })
       resText(res, 200, '测试成功')
       return
@@ -930,6 +994,10 @@ export function apply(ctx, rawConfig = {}) {
     const items = []
     for (const message of result.messages) for (const item of message.attachments) items.push(item)
     if (items.length === 0) return result
+    if (items.length > 16) {
+      for (const item of items.slice(16)) item.error = '一次最多下载 16 个入站附件，已跳过'
+      items.splice(16)
+    }
     const stamp = nowIso().replace(/[:.]/g, '-')
     const dir = path.join(stateDir, 'inbox', stamp + '-' + Math.random().toString(36).slice(2, 8))
     fs.mkdirSync(dir, { recursive: true })
@@ -968,7 +1036,7 @@ export function apply(ctx, rawConfig = {}) {
     const provider = browser.selected?.provider || 'chatgpt'
     if (provider !== 'deepseek' && provider !== 'chatgpt') throw new Error(`暂不支持的网页渠道：${provider}`)
     const page = await ensureSelectedPage(provider)
-    const expression = provider === 'deepseek' ? DEEPSEEK_EXTRACT : CHATGPT_RICH_EXTRACT
+    const expression = provider === 'deepseek' ? DEEPSEEK_RICH_EXTRACT : CHATGPT_RICH_EXTRACT
     const value = await chrome.evaluate(page.id, expression, 45000)
     const after = (await chrome.getPage(page.id)) || page
     if (state.browser?.selected) {
@@ -1087,7 +1155,7 @@ export function apply(ctx, rawConfig = {}) {
       let preview = ''
       if (type.startsWith('image/')) preview = `<img src="${safeUrl}" alt="${safeName}">`
       else if (type === 'application/pdf') preview = `<iframe src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
-      else if (type.startsWith('text/html')) preview = `<iframe sandbox="allow-scripts allow-same-origin" src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
+      else if (type.startsWith('text/html')) preview = `<iframe sandbox="allow-scripts allow-forms" src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
       return `<section class="wc-card"><div class="wc-card-head"><strong>${safeName}</strong><span>${htmlEscape(formatFileSize(record.bytes))}</span></div>${preview}<div class="wc-actions"><a href="${safeUrl}" target="_blank" rel="noopener">打开预览</a><a href="${safeUrl}" download="${safeName}">下载文件</a></div></section>`
     }).join('')
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Web Connect 本地产物</title><style>
@@ -1112,11 +1180,13 @@ export function apply(ctx, rawConfig = {}) {
     const rawText = typeof text === 'string' ? text.trim() : ''
     const fileInputs = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item.trim() !== '') : []
     if (rawText === '' && fileInputs.length === 0) throw new Error('发送内容为空')
+    if (fileInputs.length > 12) throw new Error('一次最多发送 12 个附件文件')
     const browser = state.browser || {}
     const provider = browser.selected?.provider
     if (!provider) throw new Error('还没有选择网页对话')
     if (provider !== 'chatgpt' && provider !== 'deepseek') throw new Error(`暂不支持的网页渠道：${provider}`)
     const resolvedFiles = []
+    let totalFileBytes = 0
     for (const rawPath of fileInputs) {
       const source = path.isAbsolute(rawPath) ? rawPath : path.resolve(state.preferences.projectsRoot, rawPath)
       let stat
@@ -1124,6 +1194,8 @@ export function apply(ctx, rawConfig = {}) {
       if (!stat.isFile()) throw new Error(`要发送的路径不是文件：${source}`)
       if (stat.size > 50 * 1024 * 1024) throw new Error(`要发送的文件超过 50MB：${source}`)
       if (stat.size === 0) throw new Error(`要发送的文件为空：${source}`)
+      totalFileBytes += stat.size
+      if (totalFileBytes > 120 * 1024 * 1024) throw new Error('一次发送的附件总大小不能超过 120MB')
       resolvedFiles.push({ source, stat, name: path.basename(source), mediaType: mediaTypeFor(path.basename(source)) })
     }
     const page = await ensureSelectedPage(provider)
@@ -1282,6 +1354,7 @@ export function apply(ctx, rawConfig = {}) {
     return {
       publicBase: base,
       prompt: buildPrompt(base, state.secret),
+      customInstructions: buildCustomInstructions(base, state.secret),
       sessionId: sid || null,
       workspaceId: state.workspaceId || null,
       workspacePath: state.preferences.dispatcherDir,
@@ -1349,7 +1422,6 @@ export function apply(ctx, rawConfig = {}) {
         context = await pullBrowserContext()
         state.lastContext = { provider: context.provider, title: context.title, url: context.url, chars: context.text.length, at: context.at }
         saveState()
-        forwardContext(context)
       } catch (error) { contextError = String(error?.message ?? error) }
     }
     return {
@@ -1363,8 +1435,20 @@ export function apply(ctx, rawConfig = {}) {
     const context = await pullBrowserContext()
     state.lastContext = { provider: context.provider, title: context.title, url: context.url, chars: context.text.length, at: context.at }
     saveState()
-    forwardContext(context)
     return { context: { ...context, text: context.text.slice(0, 4000), totalChars: context.text.length } }
+  })
+  registerAdmin('browser/execute', 'POST', async () => {
+    const context = await pullBrowserContext()
+    if (!context.url && !context.text) throw new Error('当前浏览器没有可读的对话')
+    const messages = Array.isArray(context.messages) ? context.messages.filter((m) => m && typeof m.text === 'string' && (m.text.trim() !== '' || (Array.isArray(m.attachments) && m.attachments.length > 0))) : []
+    if (context.provider === 'chatgpt' && messages.length === 0) throw new Error('等待 ChatGPT 对话内容加载')
+    const transcript = messages.length > 0
+      ? messages.slice(-12).map((m) => formatDispatcherMessage(m)).join(String.fromCharCode(10) + String.fromCharCode(10))
+      : context.text.slice(-16000)
+    state.lastContext = { provider: context.provider, title: context.title, url: context.url, chars: context.text.length, at: context.at }
+    saveState()
+    addInboxMessage(`网页 AI 已确认用户要求在本机实现/执行当前对话中的任务。请阅读下面的对话上下文，按用户最新要求开始执行；完成后按规则把“本地已完成…”作为用户消息回写当前网页对话（ChatGPT 或 DeepSeek），再给出最终答复。` + String.fromCharCode(10, 10) + `对话标题：${context.title || '(无)'}` + String.fromCharCode(10) + `对话 URL：${context.url || '(无)'}` + String.fromCharCode(10, 10) + transcript, 'web-ai', { ackOutbox: true })
+    return { ok: true, queued: true, provider: context.provider, title: context.title, url: context.url, messageCount: messages.length }
   })
   registerAdmin('browser/send', 'POST', async (body) => sendToWebChat(body?.text, body?.files))
 }

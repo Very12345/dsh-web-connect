@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Web Connect 网页连接",
-    "description": "设置页分区：用带密钥的提示词把只能 fetch 的网页 ChatGPT/DeepSeek 对话接入本地固定 DSH 调度会话、工作区、文件与独立浏览器。",
+    "description": "设置页分区：把网页 ChatGPT/DeepSeek 对话接入本地 DSH 调度台，自带 CDP Chrome 浏览器控制、Markdown、附件与产物预览（无需 BSK）。",
     "detail": "docs/DETAIL.md"
   }
 }

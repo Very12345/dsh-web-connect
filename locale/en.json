@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Web Connect",
-    "description": "A settings-page section that connects fetch-only web ChatGPT/DeepSeek chats to a fixed local DSH dispatcher, workspaces, files, and a dedicated Chrome browser.",
+    "description": "A settings-page section connecting web ChatGPT/DeepSeek chats to a local DSH dispatcher, with a dedicated CDP Chrome browser, Markdown, attachments and artifact previews (no BSK).",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -105,6 +105,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState('')
       const [feedback, setFeedback] = useState('')
+      const [sendFiles, setSendFiles] = useState('')
       const [projectsRoot, setProjectsRoot] = useState('')
       const [contextPreview, setContextPreview] = useState(null)
       const [contextError, setContextError] = useState('')
@@ -165,13 +166,22 @@ window.__ModuleLoader__.load({
         const data = await api('browser/pull', { method: 'POST', body: {} })
         setContextPreview({ provider: data.context.provider, title: data.context.title, url: data.context.url, chars: data.context.totalChars, preview: data.context.text })
         await loadStatus()
-        notify('已拉取当前对话并转发给本地调度台')
+        notify('已拉取当前对话预览')
+      })
+
+      const executeContext = () => run('execute', async () => {
+        setContextError('')
+        const data = await api('browser/execute', { method: 'POST', body: {} })
+        await loadStatus()
+        notify(`已交给本地执行：${data.title || data.url || '当前对话'}`)
       })
 
       const sendFeedback = () => run('send', async () => {
         if (feedback.trim() === '') return
-        await api('browser/send', { method: 'POST', body: { text: feedback } })
+        const files = sendFiles.split(String.fromCharCode(10)).map((item) => item.trim()).filter(Boolean)
+        await api('browser/send', { method: 'POST', body: { text: feedback, files } })
         setFeedback('')
+        setSendFiles('')
         await loadStatus()
         notify('已发送到网页对话')
       })
@@ -191,8 +201,8 @@ window.__ModuleLoader__.load({
 
       const copyPrompt = async () => {
         try {
-          await navigator.clipboard.writeText(status?.prompt || '')
-          notify('Custom Instructions 说明已复制')
+          await navigator.clipboard.writeText(status?.customInstructions || status?.prompt || '')
+          notify('ChatGPT 自定义指令已复制')
         } catch (e) { setError('复制失败：' + String(e?.message || e)) }
       }
 
@@ -272,16 +282,24 @@ window.__ModuleLoader__.load({
               h('h3', { style: styles.sectionTitle }, '当前对话'),
               h('span', { style: styles.muted }, status?.lastContext ? `上次：${status.lastContext.title || '未命名'} · ${formatTime(status.lastContext.at)}` : '尚无上下文记录'),
             ),
-            h('p', { style: styles.hint }, '从已绑定的 ChatGPT / DeepSeek 对话读取上下文；下面的输入框可以直接把“本地已完成…”等反馈作为用户消息写入网页对话。'),
+            h('p', { style: styles.hint }, '从已绑定的 ChatGPT / DeepSeek 对话读取上下文。ChatGPT 可通过自定义指令自动触发；DeepSeek 网页没有自定义指令/任意 URL 调用，请绑定后点“交给本地执行”。下面的输入框可把“本地已完成…”等反馈写回网页对话。'),
             h('div', { style: { ...styles.row, marginTop: '10px' } },
-              h(Button, { primary: true, onClick: pullContext, disabled: Boolean(busy) || !selected }, busy === 'pull' ? '拉取中…' : '拉取当前对话'),
+              h(Button, { primary: true, onClick: executeContext, disabled: Boolean(busy) || !selected }, busy === 'execute' ? '派发中…' : '交给本地执行'),
+              h(Button, { onClick: pullContext, disabled: Boolean(busy) || !selected }, busy === 'pull' ? '拉取中…' : '仅拉取预览'),
               contextError ? h('span', { style: { ...styles.muted, color: colors.error } }, contextError) : null,
             ),
             h('textarea', {
               style: { ...styles.textarea, marginTop: '10px' },
-              placeholder: '要写入网页输入框并发送的文本…',
+              placeholder: '要写入网页输入框并发送的文本（支持 Markdown）…',
               value: feedback,
               onChange: (e) => setFeedback(e.target.value),
+              disabled: Boolean(busy),
+            }),
+            h('textarea', {
+              style: { ...styles.textarea, marginTop: '8px', minHeight: '46px' },
+              placeholder: '本地附件路径（可选，每行一个）。图片会原生上传，其他文件生成预览与下载页…',
+              value: sendFiles,
+              onChange: (e) => setSendFiles(e.target.value),
               disabled: Boolean(busy),
             }),
             h('div', { style: { ...styles.row, marginTop: '8px' } },
@@ -306,17 +324,21 @@ window.__ModuleLoader__.load({
               h('dt', { style: styles.key }, '调度会话'), h('dd', { style: styles.val }, status?.sessionId || (status?.dispatcherError ? `未就绪：${status.dispatcherError}` : '—')),
             ),
             h('div', { style: { ...styles.row, marginTop: '10px' } },
-              h(Button, { onClick: copyPrompt }, '复制 Custom Instructions 说明'),
+              h(Button, { primary: true, onClick: copyPrompt }, '复制 ChatGPT 自定义指令'),
+            ),
+            h('details', { open: true, style: styles.details },
+              h('summary', { className: 'wc-settings-summary', style: styles.summary }, 'ChatGPT 自定义指令 / 系统提示词（复制后粘贴到 ChatGPT → 设置 → 个性化 → 自定义指令）'),
+              h('pre', { style: styles.promptPre }, status?.customInstructions || status?.prompt || '正在读取…'),
+              h('p', { style: styles.hint }, 'ChatGPT 触发固定地址后，本地会自动刷新并跟随账号最新对话。DeepSeek 网页没有自定义指令或任意 URL 调用能力，改用上方的“交给本地执行”。'),
             ),
             h('details', { style: styles.details },
-              h('summary', { className: 'wc-settings-summary', style: styles.summary }, '查看并编辑 ChatGPT 自定义指令（需要包含下方触发 URL）'),
+              h('summary', { className: 'wc-settings-summary', style: styles.summary }, '高级：旧版 GET/fetch 网页 AI 提示词（支持直接 fetch 的网页 AI）'),
               h('pre', { style: styles.promptPre }, status?.prompt || '正在读取…'),
-              h('p', { style: styles.hint }, '把上面的说明粘贴到 ChatGPT → 设置 → 个性化 → 自定义指令中。ChatGPT 触发固定地址后，本地会自动刷新并跟随账号最新对话。'),
             ),
             status?.lastError ? h('div', { style: styles.error }, '最近错误：' + status.lastError) : null,
             h('div', { style: { ...styles.row, marginTop: '12px' } },
               h('span', { style: { ...styles.muted, flex: '1 1 160px' } }, '本地项目根目录'),
-              h('input', { style: styles.input, value: projectsRoot, onChange: (e) => setProjectsRoot(e.target.value), placeholder: '例如 D:\\Code\\Atomcode' }),
+              h('input', { style: styles.input, value: projectsRoot, onChange: (e) => setProjectsRoot(e.target.value), placeholder: '例如 C:/Projects 或 /home/me/projects' }),
               h(Button, { onClick: saveProjectsRoot, disabled: Boolean(busy) || !projectsRoot.trim() }, '保存'),
               h(Button, { danger: true, onClick: resetAll, disabled: Boolean(busy) }, '重置密钥'),
             ),

@@ -139,7 +139,6 @@ export class ChromeBrowser {
     const args = [
       `--remote-debugging-port=${this.port}`,
       `--user-data-dir=${this.profileDir}`,
-      '--remote-allow-origins=*',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-mode',
@@ -293,14 +292,16 @@ export class ChromeBrowser {
         const editors = [...document.querySelectorAll('div[contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 10 && getComputedStyle(e).visibility !== 'hidden'; });
         const editor = editors[editors.length - 1];
         const draft = editor ? ((editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') ? (editor.value || '') : (editor.innerText || '')) : '';
-        const buttons = [...document.querySelectorAll('button')].filter((el) => visible(el) && !el.disabled);
-        const send = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || '')));
-        return { draft, sendEnabled: !!send, sendLabel: send ? (send.getAttribute('aria-label') || send.getAttribute('data-testid') || send.type || '') : '', bubbles: document.querySelectorAll('[data-user-message-bubble="true"]').length };
+        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/disabled/i.test(String(el.className || '')));
+        const primary = buttons.filter((el) => el.classList && el.classList.contains('ds-button--primary')).sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+        const send = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))) || primary[0];
+        return { draft, sendEnabled: !!send, sendLabel: send ? (send.getAttribute('aria-label') || send.getAttribute('data-testid') || send.type || send.className || '') : '', bubbles: document.querySelectorAll('[data-user-message-bubble="true"]').length };
       })()`
       const clickExpression = `(() => {
         const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-        const buttons = [...document.querySelectorAll('button')].filter((el) => visible(el) && !el.disabled);
-        const button = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || '')));
+        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/disabled/i.test(String(el.className || '')));
+        const primary = buttons.filter((el) => el.classList && el.classList.contains('ds-button--primary')).sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+        const button = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))) || primary[0];
         if (!button) return { clicked: false, reason: 'no-enabled-send-button' };
         button.click();
         return { clicked: true, label: button.getAttribute('aria-label') || button.getAttribute('data-testid') || button.type || '' };

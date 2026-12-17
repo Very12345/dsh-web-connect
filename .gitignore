@@ -1,0 +1,13 @@
+# Local plugin runtime data (never commit)
+state.json
+config.json
+chrome-profile/
+inbox/
+assets/
+download-test/
+*.log
+*.tmp
+.DS_Store
+node_modules/
+.env
+.env.*

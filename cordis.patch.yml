@@ -1,10 +1,14 @@
-# Web Connect —— 让网页 ChatGPT / DeepSeek 与本地 DSH 调度台、工作区、文件交互
+# Web Connect — connect web ChatGPT / DeepSeek conversations to a local DSH dispatcher.
+# Copy this config into your DSH profile patch or adjust the values after installing the bundle.
 - insert:
     - id: web-connect
       name: dsh-web-connect
       config:
         bridgePort: 8787
-        projectsRoot: 'D:\Code\Atomcode'
-        dispatcherDir: 'D:\Code\Atomcode\Web Connect 调度台'
-        publicBaseUrl: 'https://r.jina.ai/https://eric-laptop.tailed3df1.ts.net'
         chromePort: 9223
+        # Public HTTPS base used by ChatGPT web fetch. Leave empty to auto-detect
+        # Tailscale Funnel, or use a Jina Reader proxy prefix when direct Funnel is blocked:
+        # publicBaseUrl: 'https://r.jina.ai/https://your-machine.your-tailnet.ts.net'
+        # projectsRoot: 'C:/Users/YourName/WebConnectProjects'
+        # dispatcherDir: 'C:/Users/YourName/WebConnect/Dispatcher'
+        # chromePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe'

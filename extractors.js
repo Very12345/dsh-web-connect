@@ -172,3 +172,140 @@ export const CHATGPT_EXTRACT = `(() => {
   if (!text) text = raw.trim();
   return { title: document.title, url: location.href, messages, text: text.slice(0, 60000) };
 })()`
+
+
+export const DEEPSEEK_EXTRACT = `(() => {
+  const TICK = String.fromCharCode(96);
+  const LF = String.fromCharCode(10);
+  const clean = (value) => String(value == null ? '' : value).replace(/\\u00a0/g, ' ').replace(/\\r/g, '');
+  const indent = (text, prefix) => clean(text).split(LF).map((line) => prefix + line).join(LF);
+
+  function inline(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return clean(node.textContent);
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    if (['script','style','noscript','svg','button'].includes(tag)) return '';
+    if (tag === 'br') return LF;
+    if (tag === 'img') {
+      const alt = clean(node.getAttribute('alt') || '');
+      const src = node.getAttribute('src') || '';
+      if (src && /^https?:/i.test(src) && src.length < 1200) return '![' + alt + '](' + src + ')';
+      return alt ? '[图片：' + alt + ']' : '';
+    }
+    if (tag === 'code') return TICK + clean(node.textContent) + TICK;
+    if (tag === 'strong' || tag === 'b') return '**' + inlineChildren(node) + '**';
+    if (tag === 'em' || tag === 'i') return '*' + inlineChildren(node) + '*';
+    if (tag === 'del' || tag === 's') return '~~' + inlineChildren(node) + '~~';
+    if (tag === 'a') {
+      const text = inlineChildren(node).trim() || clean(node.getAttribute('href') || '');
+      const href = node.getAttribute('href') || '';
+      return href ? '[' + text + '](' + href + ')' : text;
+    }
+    return inlineChildren(node);
+  }
+  function inlineChildren(node) { return [...node.childNodes].map((child) => inline(child)).join(''); }
+
+  function block(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return clean(node.textContent).trim();
+    if (node.nodeType !== 1) return '';
+    const tag = node.tagName.toLowerCase();
+    if (['script','style','noscript','svg','button','input','textarea'].includes(tag)) return '';
+    if (/^h[1-6]$/.test(tag)) return '#'.repeat(Number(tag.slice(1))) + ' ' + inlineChildren(node).trim();
+    if (tag === 'p') return inlineChildren(node).trim();
+    if (tag === 'hr') return '---';
+    if (tag === 'pre') {
+      const code = node.querySelector('code');
+      const raw = clean(node.innerText || node.textContent || '').replace(/^\\n+|\\n+$/g, '');
+      const match = String((code && code.className) || '').match(/(?:language|lang)-([a-zA-Z0-9_+-]+)/);
+      const fence = TICK.repeat(3);
+      return fence + (match ? match[1] : '') + LF + raw + LF + fence;
+    }
+    if (tag === 'div' && /md-code-block/.test(String(node.className || ''))) {
+      const pre = node.querySelector('pre');
+      if (!pre) return '';
+      const raw = clean(pre.innerText || pre.textContent || '').replace(/^\\n+|\\n+$/g, '');
+      const langNode = node.querySelector('.md-code-block-banner span');
+      const lang = clean(langNode ? langNode.textContent : '').trim().split(/\\s+/)[0].replace(/[^a-zA-Z0-9_+-]/g, '');
+      const fence = TICK.repeat(3);
+      return fence + lang + LF + raw + LF + fence;
+    }
+    if (tag === 'div' && /md-code-block-banner/.test(String(node.className || ''))) return '';
+    if (tag === 'blockquote') return indent(renderChildren(node), '> ');
+    if (tag === 'ul' || tag === 'ol') {
+      const ordered = tag === 'ol';
+      const items = [...node.children].filter((child) => child.tagName && child.tagName.toLowerCase() === 'li');
+      return items.map((li, index) => {
+        const marker = ordered ? String(index + 1) + '. ' : '- ';
+        const text = (renderChildren(li) || inlineChildren(li).trim());
+        const lines = clean(text).split(LF);
+        return marker + lines[0] + lines.slice(1).map((line) => '  ' + line).join(LF);
+      }).join(LF);
+    }
+    if (tag === 'table') {
+      const rows = [...node.querySelectorAll('tr')].map((tr) => [...tr.children].map((cell) => inlineChildren(cell).replace(/\\s+/g, ' ').trim()));
+      if (!rows.length) return '';
+      const width = Math.max(...rows.map((row) => row.length), 1);
+      const padded = rows.map((row) => [...row, ...Array(Math.max(0, width - row.length)).fill('')]);
+      const line = (row) => '| ' + row.join(' | ') + ' |';
+      return [line(padded[0]), '| ' + Array(width).fill('---').join(' | ') + ' |', ...padded.slice(1).map(line)].join(LF);
+    }
+    if (['div','section','article','main','figure','figcaption','details','summary'].includes(tag)) return renderChildren(node);
+    return inline(node).trim();
+  }
+
+  function renderChildren(node) {
+    const chunks = [];
+    let buffer = '';
+    const flush = () => { const value = buffer.trim(); if (value) chunks.push(value); buffer = ''; };
+    for (const child of [...node.childNodes]) {
+      if (child.nodeType === 3) { buffer += clean(child.textContent); continue; }
+      if (child.nodeType !== 1) continue;
+      const tag = child.tagName.toLowerCase();
+      if (['h1','h2','h3','h4','h5','h6','p','ul','ol','pre','blockquote','table','hr','div','section','article','main','figure','figcaption','details','summary'].includes(tag)) {
+        flush();
+        const value = block(child).trim();
+        if (value) chunks.push(value);
+      } else buffer += inline(child);
+    }
+    flush();
+    return chunks.join(LF + LF);
+  }
+
+  function collectImages(root) {
+    const out = [];
+    const seen = new Set();
+    for (const img of root.querySelectorAll('img')) {
+      const r = img.getBoundingClientRect();
+      if (r.width < 30 || r.height < 30) continue;
+      const src = img.currentSrc || img.src || '';
+      if (!src || src.startsWith('data:image/svg')) continue;
+      const key = src.slice(0, 160) + '|' + (img.getAttribute('alt') || '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ type: 'image', name: img.getAttribute('alt') || 'deepseek-image.png', src });
+    }
+    return out;
+  }
+
+  const list = [...document.querySelectorAll('.ds-virtual-list')].pop() || null;
+  const items = list ? [...list.querySelectorAll('.ds-virtual-list-visible-items > *')] : [];
+  const messages = [];
+  for (const item of items) {
+    const assistant = item.querySelector('.ds-markdown, .ds-assistant-message-main-content');
+    if (assistant) {
+      const text = renderChildren(assistant).trim();
+      if (text) messages.push({ role: 'assistant', text, attachments: collectImages(item) });
+      continue;
+    }
+    const bubble = item.querySelector('.ds-collapsible-text, .ds-message, .fbb737a4') || item;
+    let text = clean(bubble.innerText || bubble.textContent || '').trim();
+    if (text) messages.push({ role: 'user', text, attachments: collectImages(item) });
+  }
+  if (!messages.length) {
+    const raw = (document.querySelector('main')?.innerText || document.body.innerText || '').trim();
+    if (raw) messages.push({ role: 'unknown', text: raw, attachments: [] });
+  }
+  return { title: document.title, url: location.href, messages, text: messages.map((m) => m.role + ': ' + m.text).join(LF + LF).slice(0, 60000) };
+})()`
