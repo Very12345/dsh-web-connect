@@ -166,7 +166,7 @@ const DISPATCHER_PROMPT = `你现在是 DeepSeek Harness 的 Web Connect 本地�
 2. 用 web_connect_workspaces 工具查看工作区、磁盘空间与偏好；按用户偏好、磁盘剩余空间和已有项目，选择已有项目或创建新工作区，并在其中创建/调度 DSH 会话（action=dispatch，传入 workspaceId/path、task）。
 3. 记住当前状态：固定调度会话、workspace 列表、创建的 sessionId 和阻塞点。需要时向网页端说明。
 4. 用户问浏览器里的原对话时，可用 web_connect_browser（action=pull）读取已选择的 ChatGPT/DeepSeek 标签页上下文；要主动把反馈写回网页输入栏时用 web_connect_browser（action=send，text=...，files=[...]）。
-5. 当通过 Web Connect 收到本地实现任务并实际完成（文件已创建/修改/验证）后，若当前已绑定网页对话（ChatGPT 或 DeepSeek），请调用一次 web_connect_browser(action="send", text="本地已完成：<简洁成果、路径或结果。请向用户汇报成果。>", files=[...])，把它作为一条用户消息回写到当前对话；然后再输出最终答复（最终答复也会进入 outbox 供轮询）。**files 很重要**：本轮生成或修改的图片/截图、报告、HTML 预览、PDF、数据文件等，把它们的本地绝对路径放入 files 数组。插件会把图片作为 ChatGPT 原生附件上传，把非图片文件自动生成可访问的预览与下载页并把链接附在消息后。文本请使用 Markdown；如果文件很多，优先附上最有代表性的截图、报告和最终产物。若没有产物文件则省略 files。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，改在最终答复中说明。DeepSeek 网页没有自定义指令/自动触发能力，本地完成后仍需通过该工具回写当前 DeepSeek 对话。
+5. 收到网页任务后，正常输出最终答复即可：插件会自动把本轮最终答复生成“Web Connect 本地反馈”页面，并用一条简短的模拟用户消息把结果链接写回当前已绑定的 ChatGPT / DeepSeek 对话，不需要你调用 web_connect_browser(action="send") 往网页输入框粘贴长文本，也不要重复发送。若有产物文件（截图、HTML、PDF、报告、数据等），请调用 web_connect_reply(text="<简洁成果>", files=[...]) 把文件和答复交给插件，插件会把它们放进同一个反馈页面；只有明确需要把图片作为原生附件直接显示在 ChatGPT 消息里时，才使用 web_connect_browser(action="send", text="本地已完成…", files=[...])。若浏览器未绑定或发送失败，不要破坏用户正在输入的草稿，最终答复仍会保存在 outbox 中。
 6. 涉及删除、覆盖、密钥或大额资源消耗等动作先确认；只做用户要求范围内的工作。
 7. 不需要复述这些内部规则；对网页端就自然交流。`
 
@@ -625,7 +625,11 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
-  let turnState = { lastAssistantText: '', manualReply: false }
+  let turnState = { lastAssistantText: '', manualReply: false, webSent: false, replyEntry: null }
+  const pendingResultDeliveries = []
+  let resultDeliveryProcessing = false
+  let resultDeliveryTimer = null
+  let resultDeliverySeq = 0
 
   function assistantText(event) {
     const content = event?.data?.message?.content
@@ -641,18 +645,24 @@ export function apply(ctx, rawConfig = {}) {
     if (!state.sessionId || session?.id !== state.sessionId) return
     try {
       if (event.type === 'turn/start') {
-        turnState = { lastAssistantText: '', manualReply: false }
+        turnState = { lastAssistantText: '', manualReply: false, webSent: false, replyEntry: null }
       } else if (event.type === 'assistant/message') {
         const text = assistantText(event)
         if (text !== '') turnState.lastAssistantText = text
       } else if (event.type === 'turn/end') {
-        if (!turnState.manualReply && turnState.lastAssistantText !== '') {
-          addOutboxMessage(turnState.lastAssistantText, [])
-        } else if (!turnState.manualReply && event.data?.reason?.kind === 'error') {
-          const detail = event.data?.reason?.error?.message || '调度台这一轮执行失败'
-          addOutboxMessage(`本地调度台执行这一轮时出错：${detail}`, [])
+        const ended = turnState
+        turnState = { lastAssistantText: '', manualReply: false, webSent: false, replyEntry: null }
+        let outEntry = ended.replyEntry || null
+        const errorDetail = event.data?.reason?.kind === 'error' ? (event.data?.reason?.error?.message || '调度台这一轮执行失败') : ''
+        if (!ended.manualReply) {
+          if (ended.lastAssistantText !== '') outEntry = addOutboxMessage(ended.lastAssistantText, [])
+          else if (errorDetail) outEntry = addOutboxMessage(`本地调度台执行这一轮时出错：${errorDetail}`, [])
         }
-        turnState = { lastAssistantText: '', manualReply: false }
+        const finalText = String((ended.manualReply ? (outEntry?.text || ended.lastAssistantText) : (ended.lastAssistantText || outEntry?.text)) || '').trim()
+        if (finalText && !ended.webSent && state.browser?.selected?.provider) {
+          const files = Array.isArray(outEntry?.localFiles) ? outEntry.localFiles : []
+          enqueueResultDelivery(finalText, files)
+        }
       }
     } catch (error) {
       console.error('[web-connect] dispatcher event handler failed:', error?.message ?? error)
@@ -690,6 +700,7 @@ export function apply(ctx, rawConfig = {}) {
     const base = await resolvePublicBase()
     const attachments = []
     const extra = []
+    const localFiles = []
     for (const rawPath of Array.isArray(filePaths) ? filePaths : []) {
       if (typeof rawPath !== 'string' || rawPath.trim() === '') continue
       const source = path.resolve(rawPath)
@@ -706,6 +717,7 @@ export function apply(ctx, rawConfig = {}) {
       state.assets[assetId] = { id: assetId, name, mediaType, bytes: stat.size, file: storedFile, createdAt: nowIso() }
       const url = `${base}/web-connect/${state.secret}/asset/${assetId}`
       attachments.push({ name, mediaType, bytes: stat.size, url })
+      localFiles.push(source)
       extra.push(isImageType(mediaType) ? `![${name}](${url})` : `[${name}](${url})`)
     }
     const pieces = []
@@ -713,6 +725,8 @@ export function apply(ctx, rawConfig = {}) {
     if (extra.length > 0) pieces.push(extra.join('\n\n'))
     const entry = addOutboxMessage(pieces.join('\n\n'), attachments)
     if (!entry) throw new Error('回复内容为空')
+    entry.localFiles = localFiles
+    saveState()
     return entry
   }
 
@@ -1138,8 +1152,13 @@ export function apply(ctx, rawConfig = {}) {
     return { assetId, name, mediaType, bytes: stat.size, url: `${humanBase}/web-connect/${state.secret}/asset/${assetId}` }
   }
 
-  async function createArtifactBundle({ summary, filePaths }) {
+  function feedbackMarkup(text) {
+    return htmlEscape(text || '').replace(/(https?:\/\/[^\s<]+)/g, (url) => `<a href="${url}" target="_blank" rel="noopener">${url}</a>`)
+  }
+
+  async function createArtifactBundle({ summary, filePaths = [], title = 'Web Connect 本地产物' }) {
     const humanBase = await resolveHumanBase()
+    const publicBase = await resolvePublicBase()
     const records = []
     for (const source of filePaths) {
       let stat
@@ -1147,7 +1166,6 @@ export function apply(ctx, rawConfig = {}) {
       if (!stat.isFile()) continue
       records.push(publishAssetCopy(source, humanBase))
     }
-    if (records.length === 0) throw new Error('没有可发布的产物文件')
     const cards = records.map((record) => {
       const type = String(record.mediaType || '')
       const safeName = htmlEscape(record.name)
@@ -1158,14 +1176,15 @@ export function apply(ctx, rawConfig = {}) {
       else if (type.startsWith('text/html')) preview = `<iframe sandbox="allow-scripts allow-forms" src="${safeUrl}" title="${safeName}" style="height:520px"></iframe>`
       return `<section class="wc-card"><div class="wc-card-head"><strong>${safeName}</strong><span>${htmlEscape(formatFileSize(record.bytes))}</span></div>${preview}<div class="wc-actions"><a href="${safeUrl}" target="_blank" rel="noopener">打开预览</a><a href="${safeUrl}" download="${safeName}">下载文件</a></div></section>`
     }).join('')
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Web Connect 本地产物</title><style>
+    const safeTitle = htmlEscape(title)
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${safeTitle}</title><style>
       :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#e5edf8;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.55}
-      main{width:min(920px,100% - 28px);margin:0 auto;padding:28px 0 48px}h1{font-size:24px;margin:0 0 8px}.lead{margin:0 0 22px;color:#9fb0c8;white-space:pre-wrap;word-break:break-word}
+      main{width:min(920px,100% - 28px);margin:0 auto;padding:28px 0 48px}h1{font-size:24px;margin:0 0 8px}.lead{margin:0 0 22px;color:#d7e2f2;white-space:pre-wrap;word-break:break-word}.lead a{color:#8ec5ff;text-decoration:underline;border:0;padding:0}
       .wc-card{border:1px solid #2b3a52;border-radius:14px;background:#111c2e;padding:14px;margin:14px 0}.wc-card-head{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:10px}.wc-card-head span{color:#8fa3bd;font-size:12px}
       .wc-card img{display:block;max-width:100%;height:auto;border-radius:10px;margin:8px 0 12px;background:#0b1220}iframe{width:100%;border:1px solid #2b3a52;border-radius:10px;background:#fff}
       .wc-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}a{color:#8ec5ff;text-decoration:none;border:1px solid #2b4f78;border-radius:8px;padding:6px 10px;font-size:13px}a:hover{background:#172b45}
       .foot{margin-top:24px;color:#7388a3;font-size:12px}
-    </style></head><body><main><h1>Web Connect 本地产物</h1><p class="lead">${htmlEscape(summary || '')}</p>${cards}<p class="foot">此页面由 Web Connect 自动生成，包含带密钥的临时文件链接。</p></main></body></html>`
+    </style></head><body><main><h1>${safeTitle}</h1><div class="lead">${feedbackMarkup(summary || '')}</div>${cards}<p class="foot">此页面由 Web Connect 自动生成，请妥善保管链接。</p></main></body></html>`
     fs.mkdirSync(assetsDir, { recursive: true })
     const pageId = `p${state.nextAssetId++}`
     const fileName = `web-connect-artifacts-${pageId}.html`
@@ -1173,10 +1192,10 @@ export function apply(ctx, rawConfig = {}) {
     fs.writeFileSync(storedFile, html, 'utf8')
     state.assets[pageId] = { id: pageId, name: fileName, mediaType: 'text/html; charset=utf-8', bytes: Buffer.byteLength(html), file: storedFile, createdAt: nowIso() }
     saveState()
-    return { url: `${humanBase}/web-connect/${state.secret}/asset/${pageId}`, records }
+    return { id: pageId, url: `${humanBase}/web-connect/${state.secret}/asset/${pageId}`, publicUrl: `${publicBase}/web-connect/${state.secret}/asset/${pageId}`, records }
   }
 
-  async function sendToWebChat(text, filePaths = []) {
+  async function sendToWebChat(text, filePaths = [], options = {}) {
     const rawText = typeof text === 'string' ? text.trim() : ''
     const fileInputs = Array.isArray(filePaths) ? filePaths.filter((item) => typeof item === 'string' && item.trim() !== '') : []
     if (rawText === '' && fileInputs.length === 0) throw new Error('发送内容为空')
@@ -1226,7 +1245,8 @@ export function apply(ctx, rawConfig = {}) {
     if (artifactUrl) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}本地产物预览与下载：${artifactUrl}${artifactLinks ? String.fromCharCode(10) + artifactLinks : ''}`
     if (artifactError) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}（部分产物预览页生成失败：${artifactError}）`
     if (imageUploadError) finalText += `${finalText ? String.fromCharCode(10, 10) : ''}（图片原生上传失败，已尝试放入预览页：${imageUploadError}）`
-    await chrome.fillComposer(page.id, finalText)
+    const sent = await chrome.fillComposer(page.id, finalText, { onlyIfEmpty: Boolean(options.onlyIfEmpty), background: Boolean(options.background) })
+    if (sent?.skipped) return { ok: false, skipped: true, reason: sent.reason || 'composer-not-empty', provider }
     await sleep(1200)
     const after = (await chrome.getPage(page.id)) || page
     if (state.browser?.selected) {
@@ -1243,6 +1263,77 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  function scheduleResultDelivery(delayMs) {
+    if (resultDeliveryTimer) clearTimeout(resultDeliveryTimer)
+    resultDeliveryTimer = setTimeout(() => {
+      resultDeliveryTimer = null
+      processResultDeliveries().catch((error) => console.error('[web-connect] result queue failed:', error?.message || error))
+    }, Math.max(250, delayMs))
+  }
+
+  async function deliverPendingResult(job) {
+    const runtime = await getBrowserRuntime().catch(() => null)
+    if (!runtime?.running) return { retry: true, reason: 'browser-not-running' }
+    const selected = state.browser?.selected
+    if (!selected?.provider) throw new Error('还没有绑定网页对话')
+    if (runtime.selectedAlive === false) throw new Error('已绑定的标签页已关闭，请重新绑定')
+    if (!job.page) {
+      job.page = await createArtifactBundle({ summary: job.text, filePaths: job.files || [], title: 'Web Connect 本地反馈' })
+    }
+    const lines = ['本地已完成，请查看本地反馈结果：', job.page.url]
+    if (job.page.publicUrl && job.page.publicUrl !== job.page.url) lines.push('网页 AI 读取地址：' + job.page.publicUrl)
+    lines.push('请打开反馈链接查看完整结果并向我汇报。')
+    const sent = await sendToWebChat(lines.join(String.fromCharCode(10)), [], { onlyIfEmpty: true, background: true })
+    if (sent?.skipped) return { retry: true, reason: sent.reason || 'composer-not-empty' }
+    if (!sent?.ok) throw new Error('反馈链接没有发送成功')
+    return { ok: true, url: job.page.url, publicUrl: job.page.publicUrl }
+  }
+
+  async function processResultDeliveries() {
+    if (resultDeliveryProcessing) return
+    resultDeliveryProcessing = true
+    try {
+      while (pendingResultDeliveries.length > 0) {
+        const job = pendingResultDeliveries[0]
+        if (job.nextAt > Date.now()) {
+          scheduleResultDelivery(job.nextAt - Date.now())
+          break
+        }
+        try {
+          const result = await deliverPendingResult(job)
+          if (result.retry) {
+            job.attempts += 1
+            const maxAttempts = result.reason === 'browser-not-running' ? 3 : 24
+            if (job.attempts < maxAttempts) {
+              job.nextAt = Date.now() + 5000
+              scheduleResultDelivery(5000)
+              break
+            }
+            throw new Error(result.reason === 'browser-not-running' ? '浏览器未运行，未发送反馈链接' : '网页输入框一直在使用中；为保护草稿没有覆盖，也没有发送反馈链接')
+          }
+          pendingResultDeliveries.shift()
+          state.lastResultDelivery = { ok: true, url: result.url, publicUrl: result.publicUrl, at: nowIso(), attempts: job.attempts }
+          saveState()
+        } catch (error) {
+          pendingResultDeliveries.shift()
+          state.lastResultDelivery = { ok: false, error: String(error?.message || error), at: nowIso(), attempts: job.attempts }
+          state.lastError = '反馈回写失败：' + String(error?.message || error)
+          saveState()
+          console.error('[web-connect] result delivery failed:', error?.message || error)
+        }
+      }
+    } finally {
+      resultDeliveryProcessing = false
+    }
+  }
+
+  function enqueueResultDelivery(text, files = []) {
+    const value = String(text ?? '').trim()
+    if (value === '') return
+    pendingResultDeliveries.push({ id: ++resultDeliverySeq, text: value, files: Array.isArray(files) ? files : [], attempts: 0, nextAt: 0, page: null })
+    processResultDeliveries().catch((error) => console.error('[web-connect] result queue failed:', error?.message || error))
+  }
+
   // -------------------------------------------------------------------------
   // DSH tools
   // -------------------------------------------------------------------------
@@ -1253,7 +1344,7 @@ export function apply(ctx, rawConfig = {}) {
 
   registerTool({
     name: 'web_connect_reply',
-    description: '向 Web Connect 网页端发送带附件的回复。text 为 Markdown 正文；files 为本地文件路径数组（图片会变成 Markdown 图片，Markdown 文档和其他文件会变成 GET 下载链接）。只能由 Web Connect 调度台会话调用。',
+    description: '向 Web Connect 调度台提交带附件的最终回复。插件会自动把本轮最终答复（以及这里的 files）生成本地“Web Connect 本地反馈”页面，并用一条短的模拟用户消息把链接写回当前网页对话。text 为 Markdown 正文；files 为本地文件绝对或相对路径数组。只能由 Web Connect 调度台会话调用。',
     parameters: {
       type: 'object',
       properties: {
@@ -1272,6 +1363,7 @@ export function apply(ctx, rawConfig = {}) {
       const files = Array.isArray(args?.files) ? args.files.filter((x) => typeof x === 'string') : []
       const entry = await appendReplyWithFiles(text, files)
       turnState.manualReply = true
+      turnState.replyEntry = entry
       return { ok: true, id: entry.id, attachments: entry.attachments || [] }
     },
   })
@@ -1304,7 +1396,7 @@ export function apply(ctx, rawConfig = {}) {
 
   registerTool({
     name: 'web_connect_browser',
-    description: 'Web Connect 调度台与已选择网页浏览器对话交互。status 查看当前绑定；pull 读取当前对话的 Markdown 上下文，并把图片/文件附件下载到本地路径后回传；send 把 text（支持 Markdown 文本）和可选的 files 作为用户消息发送回网页：图片（png/jpg/webp/gif）会原生上传到 ChatGPT 对话，其他文件自动生成可访问的预览与下载页并把链接附在消息末尾。',
+    description: 'Web Connect 调度台与已选择网页浏览器对话交互。status 查看当前绑定；pull 读取当前对话的 Markdown 上下文，并把图片/文件附件下载到本地路径后回传；send 通常不需要调用——插件会自动把最终答复生成为“本地反馈”页面并用短链接写回当前对话；send 仅用于手动控制或需要把图片（png/jpg/webp/gif）原生上传到 ChatGPT 等特殊情况，其他文件会自动生成预览与下载页。',
     parameters: {
       type: 'object',
       properties: {
@@ -1329,7 +1421,7 @@ export function apply(ctx, rawConfig = {}) {
         saveState()
         return { ok: true, ...context }
       }
-      if (action === 'send') return sendToWebChat(args?.text, args?.files)
+      if (action === 'send') { const sent = await sendToWebChat(args?.text, args?.files); turnState.webSent = true; return sent }
       throw new Error(`未知 action：${action}`)
     },
   })
@@ -1366,6 +1458,7 @@ export function apply(ctx, rawConfig = {}) {
       disk: diskInfo(state.preferences.projectsRoot),
       browser: { ...publicBrowser(), runtime: browserRuntime },
       lastContext: state.lastContext,
+      lastResultDelivery: state.lastResultDelivery || null,
     }
   }
 
@@ -1406,6 +1499,7 @@ export function apply(ctx, rawConfig = {}) {
     state.nextOutboxId = 1
     state.assets = {}
     state.lastContext = null
+    state.lastResultDelivery = null
     saveState()
     return statusPayload()
   })

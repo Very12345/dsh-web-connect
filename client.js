@@ -384,6 +384,8 @@ window.__ModuleLoader__.load({
                   h('dt', { style: styles.key }, '队列'), h('dd', { style: styles.val }, `入站 ${counts.inboxPending ?? 0} / ${counts.inboxTotal ?? 0} · 出站 ${counts.outboxPending ?? 0} / ${counts.outboxTotal ?? 0}`),
                   status?.lastContext ? h('dt', { style: styles.key }, '上次上下文') : null,
                   status?.lastContext ? h('dd', { style: styles.val }, `${status.lastContext.title || '未命名'} · ${formatTime(status.lastContext.at)}`) : null,
+                  status?.lastResultDelivery ? h('dt', { style: styles.key }, '最近反馈回写') : null,
+                  status?.lastResultDelivery ? h('dd', { style: { ...styles.val, color: status.lastResultDelivery.ok ? colors.success : colors.error } }, status.lastResultDelivery.ok ? `已发送反馈链接 · ${formatTime(status.lastResultDelivery.at)}` : `未发送：${status.lastResultDelivery.error || '未知错误'} · ${formatTime(status.lastResultDelivery.at)}`) : null,
                   status?.lastError ? h('dt', { style: styles.key }, '最近错误') : null,
                   status?.lastError ? h('dd', { style: { ...styles.val, color: colors.error } }, status.lastError) : null,
                 ),

@@ -242,11 +242,26 @@ export class ChromeBrowser {
     await sleep(1200)
   }
 
-  async fillComposer(targetId, text) {
+  async fillComposer(targetId, text, options = {}) {
     const client = await this.connectPage(targetId)
     await client.open()
     try {
-      await client.send('Page.bringToFront', {}, 5000).catch(() => {})
+      if (!options.background) await client.send('Page.bringToFront', {}, 5000).catch(() => {})
+      if (options.onlyIfEmpty) {
+        const draftResult = await client.send('Runtime.evaluate', {
+          expression: `(() => {
+            const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 10 && getComputedStyle(el).visibility !== 'hidden'; };
+            const editors = [...document.querySelectorAll('div[contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]')].filter(visible);
+            const editor = editors[editors.length - 1];
+            const draft = editor ? ((editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') ? (editor.value || '') : (editor.innerText || '')) : '';
+            return { draft: String(draft || '').trim() };
+          })()`,
+          returnByValue: true,
+        }, 10000).catch(() => ({ result: { value: { draft: '' } } }))
+        if (String(draftResult.result?.value?.draft || '') !== '') {
+          return { ok: false, method: 'cdp', skipped: true, reason: 'composer-not-empty' }
+        }
+      }
       const focusExpression = `(() => {
         const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 20 && r.height > 10 && getComputedStyle(el).visibility !== 'hidden'; };
         const candidates = [
@@ -269,10 +284,13 @@ export class ChromeBrowser {
       const focus = await client.send('Runtime.evaluate', { expression: focusExpression, returnByValue: true })
       const focused = focus.result?.value
       if (!focused?.ok) throw new Error('没有找到网页输入框')
+      const normalizeDraft = (value) => String(value || '').replace(/[\u200b\u200c\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim()
+      const firstLine = text.replace(/\r/g, '').split('\n').map((line) => line.trim()).find(Boolean) || text.trim()
+      const expectedCandidates = [normalizeDraft(firstLine.slice(0, 40)), normalizeDraft(text.trim().slice(0, 24))].filter((item) => item.length >= 2)
+      if (expectedCandidates.length === 0) expectedCandidates.push(text.trim())
       let insertError = null
       try { await client.send('Input.insertText', { text }, 5000) } catch (error) { insertError = error }
       let current = ''
-      const expectedSnippet = text.slice(0, Math.min(80, text.length))
       for (let attempt = 0; attempt < 30; attempt += 1) {
         await sleep(500)
         const verify = await client.send('Runtime.evaluate', { expression: `(() => {
@@ -281,25 +299,24 @@ export class ChromeBrowser {
           return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : el.innerText;
         })()`, returnByValue: true }, 10000).catch(() => ({ result: { value: '' } }))
         current = String(verify.result?.value || '')
-        if (current.includes(expectedSnippet)) break
+        if (expectedCandidates.some((candidate) => normalizeDraft(current).includes(candidate))) break
       }
-      if (!current.includes(expectedSnippet)) {
+      if (!expectedCandidates.some((candidate) => normalizeDraft(current).includes(candidate))) {
         throw new Error('文本没有成功填入网页输入框' + (insertError ? '：' + String(insertError.message || insertError) : ''))
       }
-      const snippet = text.slice(0, Math.min(80, text.length))
       const snapshotExpression = `(() => {
         const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
         const editors = [...document.querySelectorAll('div[contenteditable="true"], textarea, [role="textbox"][contenteditable="true"]')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 10 && getComputedStyle(e).visibility !== 'hidden'; });
         const editor = editors[editors.length - 1];
         const draft = editor ? ((editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') ? (editor.value || '') : (editor.innerText || '')) : '';
-        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/disabled/i.test(String(el.className || '')));
+        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && !String(el.className || '').split(' ').includes('ds-button--disabled'));
         const primary = buttons.filter((el) => el.classList && el.classList.contains('ds-button--primary')).sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
         const send = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))) || primary[0];
         return { draft, sendEnabled: !!send, sendLabel: send ? (send.getAttribute('aria-label') || send.getAttribute('data-testid') || send.type || send.className || '') : '', bubbles: document.querySelectorAll('[data-user-message-bubble="true"]').length };
       })()`
       const clickExpression = `(() => {
         const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && !/disabled/i.test(String(el.className || '')));
+        const buttons = [...document.querySelectorAll('button, [role="button"]')].filter((el) => visible(el) && !el.disabled && !String(el.className || '').split(' ').includes('ds-button--disabled'));
         const primary = buttons.filter((el) => el.classList && el.classList.contains('ds-button--primary')).sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
         const button = buttons.find((el) => el.type === 'submit') || buttons.find((el) => /^send( prompt| message)?$/i.test((el.getAttribute('aria-label') || '').trim())) || buttons.find((el) => el.getAttribute('data-testid') === 'send-button') || buttons.find((el) => /send|发送/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))) || primary[0];
         if (!button) return { clicked: false, reason: 'no-enabled-send-button' };
@@ -312,7 +329,7 @@ export class ChromeBrowser {
       while (Date.now() - start < 45000) {
         const snapshotResult = await client.send('Runtime.evaluate', { expression: snapshotExpression, returnByValue: true }, 12000).catch(() => ({ result: { value: null } }))
         const snapshot = snapshotResult.result?.value
-        if (snapshot && !String(snapshot.draft || '').includes(snippet)) { sent = true; break }
+        if (snapshot && !expectedCandidates.some((candidate) => normalizeDraft(snapshot.draft).includes(candidate))) { sent = true; break }
         if (snapshot?.sendEnabled && clicks < 3) {
           clicks += 1
           await client.send('Runtime.evaluate', { expression: clickExpression, returnByValue: true }, 10000).catch(() => {})
@@ -320,7 +337,7 @@ export class ChromeBrowser {
           for (let wait = 0; wait < 20; wait += 1) {
             const checkResult = await client.send('Runtime.evaluate', { expression: snapshotExpression, returnByValue: true }, 10000).catch(() => ({ result: { value: null } }))
             const check = checkResult.result?.value
-            if (check && !String(check.draft || '').includes(snippet)) { sent = true; break }
+            if (check && !expectedCandidates.some((candidate) => normalizeDraft(check.draft).includes(candidate))) { sent = true; break }
             await sleep(400)
           }
           if (sent) break

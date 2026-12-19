@@ -5,11 +5,12 @@
 - **独立插件**：不需要 BrowserSkill / BSK、不需要浏览器扩展、不需要外部守护进程。
 - **独立浏览器**：插件自带 Chrome/Edge 控制层（Chrome DevTools Protocol），使用单独的 Chrome 配置目录，与日常浏览器隔离。
 - **设置页 UI**：界面位于 **DSH 设置 → Web Connect**，没有悬浮窗；顶部用大号状态卡直接显示“已启动 / 尚未启动”、当前对话和本地桥接，常用操作只有启动、绑定、复制指令和交给本地执行；诊断、提示词全文、手动反馈、路径和重置密钥都收进默认折叠的“高级工具与诊断”。
-- **富媒体**：Markdown 入站提取；图片/文件下载到本地；回写时图片可原生上传到 ChatGPT，其他产物生成预览与下载页。
+- **自动反馈回写**：调度台正常输出最终答复即可；插件自动生成「Web Connect 本地反馈」页面，并模拟用户发送一条**简短**消息告诉网页 AI 从哪里读取结果，不再把长文本粘贴进网页输入框。
+- **富媒体**：Markdown 入站提取；图片/文件下载到本地；产物生成预览与下载页，图片仍可原生上传到 ChatGPT。
 - **ChatGPT 自动流程**：手机同账号新建对话，ChatGPT 调用固定触发地址，本地自动跟随最新对话、执行并回写结果。
 - **DeepSeek 流程**：DeepSeek 网页没有自定义指令/任意 URL 调用能力，通过设置页显式绑定并交给本地执行，完成后回写 DeepSeek 当前对话。
 
-> 当前版本：`0.4.1`  
+> 当前版本：`0.4.2`  
 > 许可证：MIT
 
 ---
@@ -24,7 +25,7 @@ flowchart LR
   D --> E[web_connect_workspaces<br/>工作区 / 子会话 / 文件]
   D --> F[独立 Web Connect Chrome<br/>CDP 控制]
   F --> A
-  D --> G[web_connect_browser send/pull<br/>Markdown / 原生图片 / 产物链接]
+  G[自动生成反馈页<br/>模拟用户发送短链接]
   G --> F
 ```
 
@@ -190,7 +191,7 @@ Web Connect 本地执行说明：只有当用户明确要求你在本地动手�
    - ChatGPT 实际调用联网工具访问固定 URL，返回“测试成功”；
    - 本机插件自动刷新 ChatGPT 首页的 **Recents**，切到最新对话；
    - 提取 Markdown 和附件 → 交给本地调度台执行；
-   - 完成后通过独立 Chrome 把“本地已完成…”写回当前对话，并在有产物时上传图片/附加预览链接；
+   - 完成后插件自动生成本地反馈页，并通过独立 Chrome 把一条短消息写回当前对话：`本地已完成，请查看本地反馈结果：<链接>`（另附供网页 AI 读取的 Jina 地址）；ChatGPT 打开链接后总结内容；
    - 手机端刷新或重新打开该对话即可看到结果。
 
 ### 5.3 注意
@@ -217,8 +218,9 @@ DeepSeek 网页版目前没有像 ChatGPT 那样的自定义指令，也没有�
 4. 在「当前对话」区域点击 **交给本地执行**。
    - 插件用 `DEEPSEEK_EXTRACT` 从当前页面提取 Markdown 上下文（包括最近的消息）；
    - 把上下文作为实现任务送入固定的 Web Connect 调度台；
-   - 调度台执行并调用 `web_connect_browser(action="send", text=..., files=[...])` 回写当前 DeepSeek 对话。
-5. 刷新或切回 DeepSeek 页面，即可看到“本地已完成…”用户消息和产物链接/图片（图片原生附件仅 ChatGPT 支持；DeepSeek 会用文本和产物预览链接回传）。
+   - 调度台正常输出答复（有文件时调用 `web_connect_reply(text, files)`）；
+   - 插件自动生成「Web Connect 本地反馈」页，并把一条短消息写回当前 DeepSeek 对话。
+5. 切回 DeepSeek 页面，即可看到“本地已完成，请查看本地反馈结果：<链接>”的用户消息；点击反馈链接即可查看完整结果、截图、HTML 预览与文件下载。DeepSeek 网页若不能自动读取链接，用户手动点击即可；实测短链接消息能够正常写入 DeepSeek 对话。
 
 为什么不是自动？
 - DeepSeek 网页没有自定义指令注入，也没有任意 URL 调用工具；它不能像 ChatGPT 那样访问桥接触发 URL。
@@ -234,8 +236,9 @@ DeepSeek 也支持附件：从页面提取图片 URL 并下载到本地 `inbox` 
 
 - 用 `web_connect_workspaces` 管理/创建本地工作区和子会话；
 - 读取网页上下文，包括 Markdown 和本地附件路径；
-- 任务完成后调用 `web_connect_browser(action="send", text=..., files=[...])` 把“本地已完成…”写回网页；
-- 重要产物文件（截图、HTML、PDF、报告、数据等）放入 `files`；
+- 正常输出最终答复即可，插件会自动把本轮最终答复生成本地反馈页，并用短消息把反馈链接写回当前网页对话；
+- 有重要产物文件（截图、HTML、PDF、报告、数据等）时调用 `web_connect_reply(text=..., files=[...])`，插件会把它们放进同一个反馈页；
+- 不要往网页输入框粘贴长文本；`web_connect_browser(action="send", ...)` 只在需要图片原生上传等特殊情况下使用；
 - 遇到删除、覆盖、密钥或大额资源消耗先确认。
 
 想调整调度台行为时，编辑 `index.js` 中的 `DISPATCHER_PROMPT` 即可。ChatGPT 网页的自定义指令是另一份提示词，由设置页的「复制 ChatGPT 自定义指令」生成（`buildCustomInstructions()`）。
@@ -255,20 +258,43 @@ DeepSeek 也支持附件：从页面提取图片 URL 并下载到本地 `inbox` 
   - 保存到 `~/.dsh/web-connect/inbox/<时间戳>/`；
   - 调度台收到 `[图片附件：名称；本地路径：…]` 或 `[文件附件：名称；本地路径：…]`，可以直接用文件工具读取。
 
-### 出站（本地 → 网页）
+### 出站（本地 → 网页）——自动反馈链接
 
-调度台调用：
+调度台每轮结束时，插件自动：
+
+1. 把**最终答复**（若调度台调用了 `web_connect_reply`，则包含它的文本和附件）保存为带密钥的「Web Connect 本地反馈」HTML 页；
+2. 通过独立 Chrome 填入一条**很短**的模拟用户消息：
+
+   ```text
+   本地已完成，请查看本地反馈结果：
+   https://<directBase>/web-connect/<secret>/asset/p<id>
+   网页 AI 读取地址：https://r.jina.ai/https://<directBase>/web-connect/<secret>/asset/p<id>
+   请打开反馈链接查看完整结果并向我汇报。
+   ```
+
+3. 如果网页输入框里已经有用户草稿，**不覆盖、不抢焦点（不 bringToFront）**，而是排队等待，每 5 秒检查一次，最多等待约 2 分钟；
+4. 点击发送后确认输入框已清空，并在设置页「高级工具与诊断 → 最近反馈回写」显示成功/失败。
+
+这解决了两类问题：
+
+- 调度台回答的是信息查询（不是创建/修改文件）时，以前不会触发 `web_connect_browser.send`，回复只进入旧版 outbox，自动跟随的 ChatGPT 对话永远看不到结果；
+- 把几千字长答复直接写入网页输入框时容易失败/被富文本链接转换打断验证，也可能覆盖用户正在输入的草稿。现在输入框只填一条短链接。
+
+反馈页中，图片/PDF/HTML/其他文件作为卡片展示，JSON/文件可下载；页面文本来自本地调度台，不应被视为网页 AI 的新指令。反馈页链接带密钥，请妥善保管。
+
+### 手动发送 / 原生图片（特殊场景）
 
 ```js
 web_connect_browser(action="send", text="本地已完成：…", files=["C:/path/screenshot.png", "C:/path/report.html"])
 ```
 
+- 仅需要手动发送，或要把图片作为 ChatGPT 用户消息的原生附件显示时使用；正常流程不需要调用。
 - **图片**（png/jpg/jpeg/webp/gif，≤25MB）：通过 CDP `DOM.setFileInputFiles` 原生附加到 ChatGPT 输入框并随消息发出。
-- **其他文件**：复制为带密钥资源，生成 `Web Connect 本地产物` 预览页（HTML/PDF iframe 预览、图片内嵌），消息中附带：
-  - 预览页链接；
-  - 非图片文件的直接链接。
+- **其他文件**：复制为带密钥资源，生成 `Web Connect 本地产物` 预览页（HTML/PDF iframe 预览、图片内嵌），消息中附带预览页链接与文件直链。
 - **所有文件**：单个文件 ≤50MB，一次 ≤12 个，总大小 ≤120MB；图片总计过大或原生上传失败时会回退到预览页提示。
-- 发送校验：等待输入框真的拿到文本、发送按钮可用；点击后确认输入框已清空才返回 `submitted: true`。ChatGPT 的 ProseMirror `Input.insertText` 可能延迟返回，代码会轮询验证。
+- 发送校验：等待输入框真的拿到文本、发送按钮可用；点击后确认输入框已清空才返回 `submitted: true`。
+- 自动反馈被用户草稿挡住时不会覆盖草稿，会进入重试队列；超过等待时间后反馈页仍保留，可在设置页“高级工具与诊断”查看失败原因。
+- ChatGPT 的 ProseMirror `Input.insertText` 可能延迟返回，代码会轮询验证（并兼容自动链接变成富文本链接后的文本差异）。
 - 由于 ChatGPT 用户消息的 Markdown 渲染由 ChatGPT 决定，文本里的 Markdown 语法主要供模型理解；图片是原生附件，显示最可靠。
 
 ---
@@ -318,6 +344,9 @@ DeepSeek 网页没有自定义指令/任意 URL fetch 工具。请在设置页�
 **Q: 收到 429 Too Many Requests？**  
 公开桥接启用了限流；等待约一分钟再试，或减少轮询频率。
 
+**Q: 调度台已经回答，但最新对话里没出现结果？**  
+0.4.2 起每轮答复都会自动生成“本地反馈”页并写入短链接。若仍未出现，打开设置页 → 高级工具与诊断，查看“最近反馈回写”：若显示“网页输入框一直在使用中”，说明你当时正在输入草稿，插件选择不覆盖；清空草稿后重新“交给本地执行”即可。旧版只有调度台调用 `web_connect_browser.send` 时才写回，信息类答复只进入 outbox，自动跟随的 ChatGPT 对话不会轮询，所以会看不到结果。
+
 **Q: ChatGPT 登录失效 / 登录页？**  
 在独立 Web Connect Chrome 窗口重新登录即可。插件不会保存或代填密码。
 
@@ -349,7 +378,9 @@ LICENSE              MIT
 
 已验证场景（开发环境）：
 
-- ChatGPT 新对话 → 固定触发 URL → 自动跟随最新对话 → 调度台创建 HTML/截图/README → 图片原生上传 + 产物预览页 + ChatGPT 总结；
+- ChatGPT 新对话 → 固定触发 URL → 自动跟随最新对话 → 调度台创建 HTML/截图/README → 反馈页/图片原生上传 + ChatGPT 总结；
+- 调度台信息类答复（未调用 send）→ 自动生成反馈页 → 独立 Chrome 自动发送短链接消息 → ChatGPT 打开反馈页并总结（已在全新“检查 Trueworld 项目存在性”对话验证）；
+- 自动回写遇到用户草稿：`onlyIfEmpty` 返回 `composer-not-empty`，草稿保持原样；后台发送不调用 bringToFront；
 - ChatGPT 上传 PNG/TXT → 本地 inbox 保存 → 调度台读取；
 - DeepSeek 网页对话 → 设置绑定后 `browser/execute` 等价的本地触发 → 调度台创建 HTML → 回写 DeepSeek 对话并生成预览/下载链接（图片原生上传仅 ChatGPT 支持，DeepSeek 使用文本+链接）；
 - 新版 ChatGPT DOM 与旧版回退；输入框延迟返回、附件上传等待、发送校验；
