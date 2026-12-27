@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-connect",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "Standalone Web Connect plugin for DeepSeek Harness: bridge web ChatGPT/DeepSeek conversations to a local dispatcher with a CDP-controlled browser, Markdown, attachments and artifact sharing. No BSK dependency.",
   "type": "module",
@@ -40,7 +40,7 @@
     }
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.3",
+    "dsh": ">=0.3.0-rc.3 <0.5.0-0",
     "node": ">=22"
   }
 }

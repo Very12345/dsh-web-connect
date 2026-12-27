@@ -734,6 +734,15 @@ export function apply(ctx, rawConfig = {}) {
   // Workspace dispatcher tools
   // -------------------------------------------------------------------------
 
+  function workspaceMainDirectory(ws) {
+    if (!ws) return ''
+    try {
+      const dir = ctx.workspaceRegistry?.environments?.mainDirectory?.(ws.defaultEnvironmentId)
+      if (typeof dir === 'string' && dir !== '') return dir
+    } catch { /* fall back for DSH versions before workspace environments */ }
+    return typeof ws.path === 'string' ? ws.path : ''
+  }
+
   function workspaceById(id) {
     if (typeof id !== 'string' || id === '') return undefined
     try { return ctx.workspaceRegistry.get(id) } catch { return undefined }
@@ -751,7 +760,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   function workspaceSummary(ws) {
-    return { id: String(ws.id), title: ws.title, path: ws.path, sessionIds: ws.sessionIds.map(String), disk: diskInfo(ws.path) }
+    const dir = workspaceMainDirectory(ws)
+    return { id: String(ws.id), title: ws.title, path: dir, sessionIds: ws.sessionIds.map(String), disk: diskInfo(dir) }
   }
 
   async function toolWorkspaces(args) {
@@ -768,7 +778,7 @@ export function apply(ctx, rawConfig = {}) {
     }
     if (action === 'inspect') {
       let dir = args?.path
-      if (!dir && args?.workspaceId) dir = workspaceById(args.workspaceId)?.path
+      if (!dir && args?.workspaceId) dir = workspaceMainDirectory(workspaceById(args.workspaceId))
       if (!dir) throw new Error('inspect 需要 path 或 workspaceId')
       const resolved = path.isAbsolute(dir) ? dir : path.join(state.preferences.projectsRoot, dir)
       if (!fs.existsSync(resolved)) throw new Error(`目录不存在：${resolved}`)
@@ -796,7 +806,7 @@ export function apply(ctx, rawConfig = {}) {
           clientTimeZone: 'Asia/Shanghai',
         }, AbortSignal.timeout(30000))
       }
-      return { ok: true, workspaceId: String(ws.id), workspacePath: ws.path, sessionId: String(created.sessionId), title }
+      return { ok: true, workspaceId: String(ws.id), workspacePath: workspaceMainDirectory(ws), sessionId: String(created.sessionId), title }
     }
     throw new Error(`未知 action：${action}`)
   }
