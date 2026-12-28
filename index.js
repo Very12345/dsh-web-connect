@@ -529,6 +529,8 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   let bridgeError = null
+  let bridgeEnabled = false
+  let bridgeStarting = null
   const bridgeServer = http.createServer((req, res) => {
     handlePublic(req, res).catch((error) => {
       console.error('[web-connect] public handler error:', error)
@@ -541,15 +543,56 @@ export function apply(ctx, rawConfig = {}) {
     console.error('[web-connect] bridge server error:', bridgeError)
   })
 
-  ctx.effect(() => {
-    bridgeServer.listen(config.bridgePort, '127.0.0.1', () => {
-      bridgeError = null
-      console.log(`[web-connect] bridge listening on 127.0.0.1:${config.bridgePort}`)
+  async function startBridgeServer() {
+    if (bridgeServer.listening) return
+    if (bridgeStarting) return bridgeStarting
+    bridgeError = null
+    bridgeStarting = new Promise((resolve, reject) => {
+      const onListening = () => {
+        cleanup()
+        bridgeError = null
+        console.log(`[web-connect] bridge listening on 127.0.0.1:${config.bridgePort}`)
+        resolve()
+      }
+      const onError = (error) => {
+        cleanup()
+        reject(new Error(String(error?.message ?? error)))
+      }
+      const cleanup = () => {
+        bridgeServer.removeListener('listening', onListening)
+        bridgeServer.removeListener('error', onError)
+      }
+      bridgeServer.once('listening', onListening)
+      bridgeServer.once('error', onError)
+      bridgeServer.listen(config.bridgePort, '127.0.0.1')
     })
-    return () => {
-      try { bridgeServer.close() } catch { /* ignore */ }
+    try { await bridgeStarting } finally { bridgeStarting = null }
+  }
+
+  async function stopBridgeServer() {
+    bridgeEnabled = false
+    if (!bridgeServer.listening) return
+    await new Promise((resolve) => {
+      try { bridgeServer.close(() => resolve()) } catch { resolve() }
+    })
+  }
+
+  ctx.effect(() => {
+    let disposed = false
+    // Opt-in only: DSH may load this plugin for its settings/tools, but the
+    // public bridge and its browser must not open unless the user turns them on.
+    if (config.autoStartBridge === true) {
+      startBridgeServer().then(() => { if (!disposed) bridgeEnabled = true }).catch((error) => {
+        if (!disposed) bridgeError = String(error?.message ?? error)
+      })
     }
-  }, 'web-connect: bridge server')
+    return () => {
+      disposed = true
+      bridgeEnabled = false
+      try { bridgeServer.close() } catch { /* ignore */ }
+      chrome.close().catch(() => {})
+    }
+  }, 'web-connect: opt-in bridge lifecycle')
 
   // -------------------------------------------------------------------------
   // Dispatcher session, prompt delivery and assistant auto-forward
@@ -1463,7 +1506,7 @@ export function apply(ctx, rawConfig = {}) {
       preferences: state.preferences,
       dispatcherError,
       lastError: state.lastError || null,
-      bridge: { port: config.bridgePort, running: !bridgeError, error: bridgeError },
+      bridge: { port: config.bridgePort, enabled: bridgeEnabled, running: Boolean(bridgeEnabled && bridgeServer.listening && !bridgeError), error: bridgeError },
       counts,
       disk: diskInfo(state.preferences.projectsRoot),
       browser: { ...publicBrowser(), runtime: browserRuntime },
@@ -1492,6 +1535,24 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   registerAdmin('status', 'GET', async () => statusPayload())
+  registerAdmin('bridge', 'POST', async (body) => {
+    const enabled = body?.enabled === true
+    if (enabled) {
+      try {
+        await startBridgeServer()
+        bridgeEnabled = true
+        bridgeError = null
+      } catch (error) {
+        bridgeEnabled = false
+        bridgeError = String(error?.message ?? error)
+        throw new Error('无法开启本地桥接：' + bridgeError)
+      }
+    } else {
+      await stopBridgeServer()
+      await chrome.close().catch(() => {})
+    }
+    return statusPayload()
+  })
   registerAdmin('preferences', 'POST', async (body) => {
     if (typeof body?.projectsRoot === 'string' && body.projectsRoot.trim() !== '') {
       const root = path.resolve(body.projectsRoot.trim())

@@ -3,6 +3,7 @@
 让 **ChatGPT / DeepSeek 网页对话** 驱动本地 **DeepSeek Harness（DSH）**：网页 AI 负责讨论与下达任务，本地 DSH 负责工作区、文件、代码执行和浏览器上下文；任务完成后，本地可以自动把结果、图片和产物链接写回原网页对话。
 
 - **独立插件**：不需要 BrowserSkill / BSK、不需要浏览器扩展、不需要外部守护进程。
+- **默认不监听**：插件加载只提供设置页；只有点击设置页的「开启 Web Connect」后才启动本地桥接与独立浏览器。关闭时立即停止桥接并关闭独立浏览器，不留 8787/9223 监听。
 - **独立浏览器**：插件自带 Chrome/Edge 控制层（Chrome DevTools Protocol），使用单独的 Chrome 配置目录，与日常浏览器隔离。
 - **设置页 UI**：界面位于 **DSH 设置 → Web Connect**，没有悬浮窗；顶部用大号状态卡直接显示“已启动 / 尚未启动”、当前对话和本地桥接，常用操作只有启动、绑定、复制指令和交给本地执行；诊断、提示词全文、手动反馈、路径和重置密钥都收进默认折叠的“高级工具与诊断”。
 - **自动反馈回写**：调度台正常输出最终答复即可；插件自动生成「Web Connect 本地反馈」页面，并模拟用户发送一条**简短**消息告诉网页 AI 从哪里读取结果，不再把长文本粘贴进网页输入框。
@@ -10,7 +11,7 @@
 - **ChatGPT 自动流程**：手机同账号新建对话，ChatGPT 调用固定触发地址，本地自动跟随最新对话、执行并回写结果。
 - **DeepSeek 流程**：DeepSeek 网页没有自定义指令/任意 URL 调用能力，通过设置页显式绑定并交给本地执行，完成后回写 DeepSeek 当前对话。
 
-> 当前版本：`0.4.3`  
+> 当前版本：`0.4.4`  
 > 许可证：MIT
 
 ---
@@ -111,6 +112,7 @@ cd dsh-web-connect
 | `chromePath` | 自动查找 Chrome/Edge | 浏览器可执行文件路径。 |
 | `chromeProfileDir` | `~/.dsh/web-connect/chrome-profile` | 独立浏览器配置目录；不要用日常浏览器配置目录。 |
 | `stateDir` | `~/.dsh/web-connect` | 插件状态、附件、预览产物目录。 |
+| `autoStartBridge` | `false` | 是否在插件加载时自动开启桥接；默认为 `false`，强烈建议保持关闭。 |
 
 > 本机私有 `config.json` 的字段会覆盖插件默认配置；它不进入 Git，也不会被 README 或插件提交带走。
 
@@ -142,8 +144,8 @@ ChatGPT 网页的联网工具必须能访问到本机 `bridgePort`。常见做�
 
 ## 4. 首次启动独立浏览器并登录
 
-1. 打开 **DSH → 设置 → Web Connect**。
-2. 点击 **启动 Web Connect 浏览器**。
+1. 打开 **DSH → 设置 → Web Connect**。此时默认显示“Web Connect 未开启”，本地 `8787` 不会监听。
+2. 点击 **开启 Web Connect**。只有此时才会启动本地桥接与独立浏览器。
    - 插件会在独立配置目录启动 Chrome/Edge，并打开 `https://chatgpt.com/`。
    - 不需要安装任何扩展。
 3. 在这个独立浏览器窗口中登录你手机上使用的同一个 ChatGPT 账号。
@@ -301,6 +303,7 @@ web_connect_browser(action="send", text="本地已完成：…", files=["C:/path
 
 ## 9. 安全设计
 
+- **显式开启、默认关闭**：插件激活本身不会调用 `http.createServer().listen()`；设置页「开启 Web Connect」是唯一默认入口（除非显式配置 `autoStartBridge: true`）。设置页「关闭 Web Connect」会关闭桥接服务器并关闭独立 Chrome，插件卸载/DSH 退出时也会清理浏览器进程。
 - **公网入口只有带密钥路径**：`/web-connect/<secret>/...`。密钥 24 字节随机数（base64url），首次运行生成并持久化；设置页可一键重置；比较使用常量时间。
 - **管理员接口**：`/api/web-connect/*` 走 DSH 同源登录态，不使用公开密钥。
 - **限流**：公开读取按来源 IP 限制约 900 req/min；写入限制约 90 条/min；单条消息 ≤6000 字符；单次入站附件最多 16 个。
@@ -325,6 +328,9 @@ web_connect_browser(action="send", text="本地已完成：…", files=["C:/path
 ---
 
 ## 11. 常见问题
+
+**Q: 没使用 Web Connect，为什么之前有后台端口？**  
+0.4.4 起修复：插件加载默认不再监听；需在设置页手动“开启 Web Connect”。如果仍检测到旧的 `8787` 监听，重启 DSH 让新版本生效；也可检查是否自行配置了 `autoStartBridge: true`。
 
 **Q: 设置页没有 Web Connect 分区？**  
 重新打开设置窗口，或刷新 DSH 页面。确认插件 active，版本较新。

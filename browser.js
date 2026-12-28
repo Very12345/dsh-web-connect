@@ -158,6 +158,20 @@ export class ChromeBrowser {
     throw new Error('Chrome 启动超时：没有检测到本地 DevTools 端口')
   }
 
+  async close() {
+    const version = await this.version(1200)
+    if (!version?.webSocketDebuggerUrl) return { ok: true, running: false }
+    const client = await new CdpClient(version.webSocketDebuggerUrl).open(8000).catch(() => null)
+    if (client) {
+      try { await client.send('Browser.close', {}, 5000).catch(() => {}) } finally { client.close() }
+    }
+    for (let i = 0; i < 20; i += 1) {
+      await sleep(250)
+      if (!(await this.version(500))) return { ok: true, running: false }
+    }
+    return { ok: false, running: true, error: '浏览器没有在预期时间内退出' }
+  }
+
   async newPage(url) {
     const version = await this.ensureRunning()
     if (!version.webSocketDebuggerUrl) throw new Error('Chrome 没有返回 DevTools WebSocket 地址')

@@ -5,6 +5,8 @@
       name: dsh-web-connect
       config:
         bridgePort: 8787
+        # Default false: the bridge stays off until enabled in Settings -> Web Connect.
+        # autoStartBridge: true
         chromePort: 9223
         # Public HTTPS base used by ChatGPT web fetch. Leave empty to auto-detect
         # Tailscale Funnel, or use a Jina Reader proxy prefix when direct Funnel is blocked:

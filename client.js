@@ -154,6 +154,22 @@ window.__ModuleLoader__.load({
         try { await fn() } catch (e) { setError(String(e?.message || e)) } finally { setBusy('') }
       }
 
+      const enableBridge = () => run('enable', async () => {
+        await api('bridge', { method: 'POST', body: { enabled: true } })
+        try {
+          await api('browser/launch', { method: 'POST', body: { url: 'https://chatgpt.com/' } })
+        } finally {
+          await loadStatus()
+        }
+        notify('Web Connect 已开启：本地桥接只监听 127.0.0.1，并已打开独立浏览器。')
+      })
+
+      const disableBridge = () => run('disable', async () => {
+        await api('bridge', { method: 'POST', body: { enabled: false } })
+        await loadStatus()
+        notify('Web Connect 已关闭，本地桥接与独立浏览器均已停止。')
+      })
+
       const launch = () => run('launch', async () => {
         await api('browser/launch', { method: 'POST', body: { url: 'https://chatgpt.com/' } })
         await loadStatus()
@@ -223,7 +239,8 @@ window.__ModuleLoader__.load({
       const runtime = browser.runtime || {}
       const loading = status === null && !error
       const running = Boolean(runtime.running)
-      const healthOk = Boolean(status?.bridge?.running && !status?.bridge?.error)
+      const bridgeEnabled = Boolean(status?.bridge?.enabled)
+      const healthOk = Boolean(bridgeEnabled && status?.bridge?.running && !status?.bridge?.error)
       const pages = Array.isArray(runtime.pages) ? runtime.pages : []
       const chatPages = pages.filter((page) => page.provider === 'chatgpt' || page.provider === 'deepseek')
       const selected = running && runtime.selectedAlive !== false ? (browser.selected || null) : null
@@ -262,33 +279,38 @@ window.__ModuleLoader__.load({
           h('section', { style: styles.hero },
             h('div', { style: styles.heroTop },
               h('div', { style: styles.heroStatus },
-                h('span', { style: { ...styles.dot, width: '12px', height: '12px', marginTop: '5px', background: running ? colors.success : colors.muted } }),
+                h('span', { style: { ...styles.dot, width: '12px', height: '12px', marginTop: '5px', background: bridgeEnabled ? colors.success : colors.muted } }),
                 h('div', null,
-                  h('h3', { style: styles.heroTitle }, loading ? '正在检查状态…' : running ? 'Web Connect 已启动' : 'Web Connect 尚未启动'),
+                  h('h3', { style: styles.heroTitle }, loading ? '正在检查状态…' : !bridgeEnabled ? 'Web Connect 未开启' : running ? 'Web Connect 已开启' : '桥接已开启 · 浏览器未启动'),
                   h('p', { style: styles.heroSub }, loading
                     ? '正在读取独立浏览器和本地桥接状态。'
-                    : running
-                      ? (selected ? `独立浏览器正在运行 · 当前对话：${selectedLabel}「${selected.title || '未命名对话'}」` : '独立浏览器正在运行。请在下方选择要连接的对话。')
-                      : '点击右侧按钮启动独立浏览器。首次使用只需在其中登录 ChatGPT（或 DeepSeek）一次。'),
+                    : !bridgeEnabled
+                      ? '当前没有后台监听。点击右侧开启后，才会启动本地桥接与独立浏览器。'
+                      : running
+                        ? (selected ? `独立浏览器正在运行 · 当前对话：${selectedLabel}「${selected.title || '未命名对话'}」` : '独立浏览器正在运行。请在下方选择要连接的对话。')
+                        : '本地桥接已开启，但独立浏览器尚未运行。点击右侧按钮启动浏览器。'),
                 ),
               ),
               h('div', { style: styles.heroActions },
-                h(Button, { primary: true, onClick: launch, disabled: Boolean(busy) || loading }, busy === 'launch' || loading ? '正在检查…' : (running ? '打开 ChatGPT' : '启动 Web Connect')),
+                !bridgeEnabled
+                  ? h(Button, { primary: true, onClick: enableBridge, disabled: Boolean(busy) || loading }, busy === 'enable' ? '正在开启…' : loading ? '正在检查…' : '开启 Web Connect')
+                  : h(Button, { primary: true, onClick: launch, disabled: Boolean(busy) }, busy === 'launch' ? '正在启动…' : (running ? '打开 ChatGPT' : '启动独立浏览器')),
+                bridgeEnabled ? h(Button, { danger: true, onClick: disableBridge, disabled: Boolean(busy) }, busy === 'disable' ? '正在关闭…' : '关闭 Web Connect') : null,
                 h(Button, { onClick: refreshBrowser, disabled: Boolean(busy) }, '刷新状态'),
               ),
             ),
             h('div', { style: styles.heroSteps },
+              statusItem('本地桥接', loading ? '检查中…' : !bridgeEnabled ? '已关闭 · 未监听' : healthOk ? `已开启 · 127.0.0.1:${status?.bridge?.port || 8787}` : '异常', healthOk),
               statusItem('独立浏览器', loading ? '检查中…' : running ? '已启动 · 可最小化' : '未启动', running),
               statusItem('当前对话', loading ? '检查中…' : selected ? `${selectedLabel} · ${selected.title || '未命名'}` : '尚未绑定', Boolean(selected)),
-              statusItem('本地桥接', loading ? '检查中…' : healthOk ? '正常' : '异常', healthOk),
             ),
-            h('p', { style: styles.footnote }, '状态每 5 秒自动刷新。保持独立浏览器窗口运行（可最小化）；如页面显示登录，请在该窗口登录。'),
+            h('p', { style: styles.footnote }, '默认关闭，不会在后台监听。仅在你点击“开启 Web Connect”后监听 127.0.0.1；状态每 5 秒自动刷新。关闭时会同时停止桥接和独立浏览器。'),
           ),
 
           h('section', { style: styles.card },
             h('div', { style: styles.sectionTitleRow },
               h('h3', { style: styles.sectionTitle }, '当前对话'),
-              h('span', { style: styles.muted }, loading ? '检查中…' : running ? (selected ? `已绑定：${selectedLabel} · ${selected.title || '未命名'}` : '尚未绑定') : '等待启动浏览器'),
+              h('span', { style: styles.muted }, loading ? '检查中…' : !bridgeEnabled ? 'Web Connect 未开启' : running ? (selected ? `已绑定：${selectedLabel} · ${selected.title || '未命名'}` : '尚未绑定') : '等待启动浏览器'),
             ),
             h('p', { style: styles.hint }, '点一下要连接的标签页即可绑定；ChatGPT 和 DeepSeek 的对话都可以在这里切换。'),
             chatPages.length > 0
@@ -304,7 +326,7 @@ window.__ModuleLoader__.load({
                     h(Button, { primary: active, onClick: () => selectTab(page), disabled: Boolean(busy) || active }, active ? '当前对话' : '绑定'),
                   )
                 }))
-              : h('p', { style: styles.hint }, running ? '还没有 ChatGPT / DeepSeek 标签页。请点击上方“打开 ChatGPT”，或在独立浏览器窗口中打开 chat.deepseek.com。' : '启动浏览器后，这里会列出可绑定的 ChatGPT / DeepSeek 标签页。'),
+              : h('p', { style: styles.hint }, !bridgeEnabled ? '开启 Web Connect 后，这里会列出可绑定的 ChatGPT / DeepSeek 标签页。' : running ? '还没有 ChatGPT / DeepSeek 标签页。请点击上方“打开 ChatGPT”，或在独立浏览器窗口中打开 chat.deepseek.com。' : '启动浏览器后，这里会列出可绑定的 ChatGPT / DeepSeek 标签页。'),
           ),
 
           h('section', { style: styles.card },
@@ -312,9 +334,11 @@ window.__ModuleLoader__.load({
               h('h3', { style: styles.sectionTitle }, '下一步'),
               selected ? h('span', { style: styles.pill }, selectedLabel) : null,
             ),
-            !running
-              ? h('p', { style: styles.hint }, '先点击上方的“启动 Web Connect”，在弹出的独立浏览器中登录，然后回到这里绑定对话。')
-              : !selected
+            !bridgeEnabled
+              ? h('p', { style: styles.hint }, 'Web Connect 当前已关闭，没有后台监听。点击上方的“开启 Web Connect”后再使用。')
+              : !running
+                ? h('p', { style: styles.hint }, '先点击上方的“启动独立浏览器”，在弹出的独立浏览器中登录，然后回到这里绑定对话。')
+                : !selected
                 ? h('p', { style: styles.hint }, '请先在上面的“当前对话”里绑定一条 ChatGPT 或 DeepSeek 标签页。绑定后这里会显示对应的使用方式。')
                 : selected.provider === 'deepseek'
                   ? h('div', null,
@@ -376,7 +400,7 @@ window.__ModuleLoader__.load({
               h('div', { style: styles.subcard },
                 h('h3', { style: styles.sectionTitle }, '连接与诊断'),
                 h('dl', { style: styles.kv },
-                  h('dt', { style: styles.key }, '本地桥接'), h('dd', { style: styles.val }, healthOk ? `正常 · 端口 ${status?.bridge?.port || 8787}` : `异常：${status?.bridge?.error || '无法连接'}`),
+                  h('dt', { style: styles.key }, '本地桥接'), h('dd', { style: styles.val }, !bridgeEnabled ? '已关闭（未监听）' : healthOk ? `运行中 · 127.0.0.1:${status?.bridge?.port || 8787}` : `异常：${status?.bridge?.error || '无法连接'}`),
                   h('dt', { style: styles.key }, '公网入口'), h('dd', { style: styles.val }, status?.publicBase || '—'),
                   h('dt', { style: styles.key }, '浏览器状态'), h('dd', { style: styles.val }, running ? `运行中 · DevTools ${browser.port || 9223} · ${browser.profileDir || ''}` : '未启动'),
                   h('dt', { style: styles.key }, '调度台目录'), h('dd', { style: styles.val }, status?.workspacePath || '—'),
